@@ -15,6 +15,7 @@ type StepCounterNative = {
   startAccelService(): boolean;
   stopAccelService(): boolean;
   readAccelTotal(): number;
+  getFirstInstallTime(): number;
 };
 
 const safe = <T>(fn: () => T, fallback: T): T => {
@@ -33,6 +34,8 @@ export const isIgnoringBatteryOptimizations = () => safe(() => native!.isIgnorin
 export const openBatterySettings = () => safe(() => native!.openBatterySettings(), false);
 /** Opens the maker's Autostart page (Xiaomi, Oppo, Vivo...). False if there isn't one. */
 export const openAutostartSettings = () => safe(() => native!.openAutostartSettings(), false);
+/** When the app was first installed on this phone (ms), or 0 if unknown. Changes on reinstall / new phone. */
+export const getFirstInstallTime = () => safe(() => native!.getFirstInstallTime(), 0);
 /** Opens GainQuest's page in system settings. */
 export const openAppSettings = () => safe(() => native!.openAppSettings(), false);
 

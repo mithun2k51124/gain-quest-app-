@@ -81,6 +81,18 @@ class StepCounterModule : Module() {
       StepService.prefs(context).getLong(StepService.KEY_TOTAL, 0L).toDouble()
     }
 
+    /**
+     * When the app was first installed on this phone (ms). Stays the same across updates;
+     * changes on a reinstall or a new phone, which is how we spot restored data.
+     */
+    Function("getFirstInstallTime") {
+      try {
+        context.packageManager.getPackageInfo(context.packageName, 0).firstInstallTime.toDouble()
+      } catch (e: Exception) {
+        0.0
+      }
+    }
+
     /** Phone maker, lowercased (e.g. "xiaomi", "oppo", "samsung"). */
     Function("getManufacturer") {
       (Build.MANUFACTURER ?: "").lowercase()

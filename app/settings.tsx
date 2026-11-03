@@ -24,6 +24,7 @@ import { RefreshScrollView } from '../components/PullToRefresh';
 import { useTurnOnSteps, StepsGoalModal, formatK } from '../components/StepsWidget';
 import { disableSteps, stepsEnabledSetting, hasActivityPermission } from '../utils/stepPermission';
 import { getStepMode } from '../modules/step-counter';
+import { exportBackup, estimateBackupSize, formatBytes, lastBackupAt, pickBackupFile, restoreBackup } from '../utils/backup';
 
 // Option generators
 const range = (start: number, end: number, step = 1) => {
@@ -52,9 +53,12 @@ export default function SettingsScreen() {
   const [stepsOn, setStepsOn] = useState(false);
   const [stepsGoalOpen, setStepsGoalOpen] = useState(false);
   const turnOnSteps = useTurnOnSteps();
+  const [lastBackup, setLastBackup] = useState(0);
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const load = useCallback(() => {
     setGoals(getGoals());
+    setLastBackup(lastBackupAt());
     // On only if turned on here AND the permission is still allowed in phone settings
     if (stepsEnabledSetting()) hasActivityPermission().then(setStepsOn);
     else setStepsOn(false);
@@ -78,6 +82,93 @@ export default function SettingsScreen() {
     updateGoals({ [key]: val });
     setGoals(getGoals());
   };
+
+  const runExport = async (withPhotos: boolean) => {
+    setBackupBusy(true);
+    try {
+      const ok = await exportBackup(withPhotos);
+      if (!ok) showAlert('Not available', "Sharing isn't available on this phone.");
+      setLastBackup(lastBackupAt());
+    } catch (e) {
+      logError('exportBackup', e);
+      showAlert('Backup failed', 'Could not create the backup file. Please try again.');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (backupBusy) return;
+    setBackupBusy(true);
+    let size;
+    try { size = await estimateBackupSize(); } finally { setBackupBusy(false); }
+    if (!size || size.photoCount === 0) { runExport(false); return; }
+    showAlert(
+      'Include progress photos?',
+      `You have ${size.photoCount} progress photo${size.photoCount === 1 ? '' : 's'}. With photos the file is bigger and may be too large for WhatsApp or email.`,
+      [
+        { text: `No (${formatBytes(size.withoutPhotos)})`, onPress: () => runExport(false) },
+        { text: `Yes (${formatBytes(size.withPhotos)})`, onPress: () => runExport(true) },
+      ]
+    );
+  };
+
+  const handleImport = async () => {
+    if (backupBusy) return;
+    let picked;
+    try {
+      picked = await pickBackupFile();
+    } catch (e) {
+      logError('pickBackup', e);
+      showAlert('Could not open the file', 'Please try again.');
+      return;
+    }
+    if (!picked.ok) {
+      if (picked.reason === 'invalid') showAlert('Not a GainQuest backup', "This file isn't a GainQuest backup, so nothing was changed.");
+      if (picked.reason === 'newer') showAlert('Update GainQuest first', 'This backup was made with a newer version of GainQuest. Update the app, then import it again.');
+      return;
+    }
+    const { backup, summary } = picked;
+    const when = isNaN(summary.exportedAt.getTime()) ? 'this backup'
+      : `the backup from ${summary.exportedAt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+    const parts = [
+      `${summary.daysLogged} day${summary.daysLogged === 1 ? '' : 's'} logged`,
+      `${summary.workouts} workout${summary.workouts === 1 ? '' : 's'}`,
+      summary.photos > 0 ? `${summary.photos} photo${summary.photos === 1 ? '' : 's'}` : 'no photos',
+    ];
+    showAlert(
+      'Replace all your data?',
+      `This will replace everything in GainQuest on this phone with ${when} (${parts.join(', ')}). This can't be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Replace',
+          style: 'destructive',
+          onPress: async () => {
+            setBackupBusy(true);
+            try {
+              await restoreBackup(backup);
+              load();
+              showAlert('Backup restored ✓', 'Your data has been restored from the backup.');
+            } catch (e) {
+              logError('restoreBackup', e);
+              showAlert('Restore failed', 'Nothing was changed. The backup file may be damaged.');
+            } finally {
+              setBackupBusy(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const lastBackupText = (() => {
+    if (!lastBackup) return 'No backup yet';
+    const days = Math.floor((Date.now() - lastBackup) / 86_400_000);
+    if (days <= 0) return 'Last backup: today';
+    if (days === 1) return 'Last backup: yesterday';
+    return `Last backup: ${days} days ago`;
+  })();
 
   const handleResetData = () => {
     showAlert(
@@ -272,6 +363,34 @@ export default function SettingsScreen() {
                 <Text style={styles.prefSub}>Switch between light and dark themes</Text>
               </View>
               <Toggle value={isDark} onToggle={toggleDark} />
+            </View>
+          </View>
+        </Card>
+
+        {/* ── Backup ───────────────────────────────────────────────────── */}
+        <SectionHeader title="Backup" icon="cloud-upload-outline" />
+        <Card accent={C.accent}>
+          <View style={styles.section}>
+            <Text style={styles.prefLabel}>{lastBackupText}</Text>
+            <Text style={[styles.prefSub, { marginTop: 2 }]}>
+              Save a backup file to Google Drive, WhatsApp or email, to keep your data safe or move it to a new phone. Import replaces all data on this phone with the backup.
+            </Text>
+            <View style={{ marginTop: 14 }}>
+              <Btn
+                label={backupBusy ? 'Working…' : 'Export backup'}
+                icon="share-outline"
+                color={C.accent}
+                onPress={handleExport}
+              />
+            </View>
+            <View style={{ marginTop: 10 }}>
+              <Btn
+                label="Import backup"
+                icon="download-outline"
+                color={C.accent}
+                outline
+                onPress={handleImport}
+              />
             </View>
           </View>
         </Card>

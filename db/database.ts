@@ -32,7 +32,16 @@ export function initializeDatabase(): void {
   db.execSync(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+  `);
+  createBaseSchema(db);
 
+  runMigrations(db);
+  seedDefaults(db);
+}
+
+/** The v1 tables. Every later change is a migration (see MIGRATIONS). */
+function createBaseSchema(db: DbLike): void {
+  db.execSync(`
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -172,9 +181,10 @@ export function initializeDatabase(): void {
       exercise_name TEXT PRIMARY KEY
     );
   `);
+}
 
-  runMigrations(db);
-
+/** Rows every install needs (only added when missing). */
+function seedDefaults(db: DbLike): void {
   const goalCount = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM goals');
   if (!goalCount || goalCount.c === 0) {
     db.execSync(`
@@ -353,18 +363,22 @@ const MIGRATIONS: ((db: DbLike) => void)[] = [
   (db) => db.execSync(`UPDATE goals SET steps_goal = 0 WHERE steps_goal = 8000;`),
 ];
 
-function runMigrations(db: DbLike): void {
+function runMigrations(db: DbLike, upTo = MIGRATIONS.length, inTransaction = false): void {
   let version = db.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
-  while (version < MIGRATIONS.length) {
+  while (version < upTo) {
     const migrate = MIGRATIONS[version];
     const next = version + 1;
-    db.withTransactionSync(() => {
+    const step = () => {
       migrate(db);
       db.execSync(`PRAGMA user_version = ${next}`);
-    });
+    };
+    if (inTransaction) step(); else db.withTransactionSync(step);
     version = next;
   }
 }
+
+/** Database version this app expects (the newest migration). */
+export const SCHEMA_VERSION = MIGRATIONS.length;
 
 /** Local-time YYYY-MM-DD (never use toISOString for dates — it is UTC). */
 export function toDateStr(d: Date): string {
@@ -1549,6 +1563,90 @@ export function getProgressPhotoDates(): string[] {
     'SELECT DISTINCT photo_date FROM progress_photos ORDER BY photo_date ASC'
   );
   return rows.map(r => r.photo_date);
+}
+
+// ── Backup export ──────────────────────────────────────────────────────────
+/** Settings that only make sense on this phone, so they're left out of a backup file. */
+export const DEVICE_ONLY_SETTINGS = [
+  'install_time', 'step_last_total', 'step_last_read_at', 'step_last_boot_count',
+  'steps_battery_asked', 'steps_autostart_tip', 'profile_pic',
+];
+
+/** Every row of every app table, plus the schema version, for a backup file. */
+export function exportAllTables(): { schemaVersion: number; tables: Record<string, any[]> } {
+  const db = getDb();
+  const schemaVersion = db.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
+  const names = db.getAllSync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+  ).map(r => r.name);
+  const tables: Record<string, any[]> = {};
+  for (const name of names) {
+    let rows = db.getAllSync<any>(`SELECT * FROM "${name}"`);
+    if (name === 'settings') rows = rows.filter(r => !DEVICE_ONLY_SETTINGS.includes(r.key));
+    tables[name] = rows;
+  }
+  return { schemaVersion, tables };
+}
+
+/** Settings kept from THIS phone when a backup is imported (phone preferences, not data). */
+const KEEP_ON_IMPORT = ['dark_mode', 'profile_pic', 'install_time', 'steps_battery_asked', 'steps_autostart_tip'];
+
+/**
+ * Replaces ALL app data with a backup's tables, in one transaction (any error = nothing changes).
+ *
+ * The backup may come from an older app version. So the database is rebuilt at the backup's
+ * version (base tables + migrations up to it), the backup's rows go in, and then the remaining
+ * migrations run, exactly like an app update would upgrade that data.
+ */
+export function importAllTables(schemaVersion: number, tables: Record<string, any[]>): void {
+  const db = getDb();
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1) throw new Error('bad_schema');
+  if (schemaVersion > MIGRATIONS.length) throw new Error('newer_schema');
+
+  const kept = db.getAllSync<{ key: string; value: string }>(
+    `SELECT key, value FROM settings WHERE key IN (${KEEP_ON_IMPORT.map(() => '?').join(',')})`, KEEP_ON_IMPORT);
+
+  const appTables = () => db.getAllSync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+  ).map(r => r.name);
+
+  db.withTransactionSync(() => {
+    for (const t of appTables()) db.execSync(`DROP TABLE IF EXISTS "${t}"`);
+    db.execSync('PRAGMA user_version = 0');
+    createBaseSchema(db);
+    runMigrations(db, schemaVersion, true);
+    // Migrations add starter rows; the backup's rows replace them
+    for (const t of appTables()) db.execSync(`DELETE FROM "${t}"`);
+
+    const existing = new Set(appTables());
+    for (const [table, rows] of Object.entries(tables)) {
+      if (!existing.has(table) || !Array.isArray(rows)) continue;
+      const cols = new Set(db.getAllSync<{ name: string }>(`PRAGMA table_info("${table}")`).map(c => c.name));
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const keys = Object.keys(row).filter(k => cols.has(k));
+        if (!keys.length) continue;
+        db.runSync(
+          `INSERT OR REPLACE INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`,
+          keys.map(k => row[k])
+        );
+      }
+    }
+
+    runMigrations(db, MIGRATIONS.length, true);
+    for (const k of kept) db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k.key, k.value]);
+  });
+  seedDefaults(db); // anything a backup lacks (e.g. no goals row) gets its default
+}
+
+/** Points a progress photo row at a new file. */
+export function setProgressPhotoUri(id: number, uri: string): void {
+  getDb().runSync('UPDATE progress_photos SET uri=? WHERE id=?', [uri, id]);
+}
+
+/** Every progress photo row (id + file), e.g. to drop rows whose file is gone after a restore. */
+export function getAllProgressPhotoRows(): { id: number; uri: string }[] {
+  return getDb().getAllSync<{ id: number; uri: string }>('SELECT id, uri FROM progress_photos');
 }
 
 export function deleteProgressPhoto(id: number, uri: string): void {

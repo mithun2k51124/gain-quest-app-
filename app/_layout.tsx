@@ -16,6 +16,7 @@ import { initReminders, onReminderTap } from '../utils/reminders';
 import { isSwipeLocked } from '../utils/swipeLock';
 import '../utils/stepTask'; // defines the background step job before Android runs it
 import { ensureStepJob } from '../utils/stepPermission';
+import { handleRestoreIfNeeded } from '../utils/backup';
 import { useFonts } from 'expo-font';
 import { FONT_ASSETS } from '../constants/fonts';
 
@@ -106,6 +107,7 @@ function RootLayoutInner() {
   useEffect(() => {
     try {
       initializeDatabase();
+      handleRestoreIfNeeded(); // after a backup restore: fresh step baseline, drop missing photos
       initReminders();
       ensureStepJob(); // background step job on only while steps are on and allowed
       const done = getOnboardingComplete();
@@ -123,11 +125,12 @@ function RootLayoutInner() {
       // Small delay so the navigator is mounted when the app was launched by the tap
       setTimeout(() => {
         const t = String(Date.now());
-        switch (kind) {
+        switch (kind as string) {
           case 'water':    router.navigate({ pathname: '/tracker', params: { openSection: 'water', t } } as any); break;
           case 'protein':  router.navigate({ pathname: '/tracker', params: { openSection: 'nutrition', t } } as any); break;
           case 'supplement': router.navigate({ pathname: '/tracker', params: { openSection: 'supplements', t } } as any); break;
           case 'workout':  router.navigate({ pathname: '/workouts', params: { openTab: 'Log' } } as any); break;
+          case 'backup':   router.navigate('/settings' as any); break; // monthly backup reminder
           default: break; // custom: just open the app
         }
       }, 300);

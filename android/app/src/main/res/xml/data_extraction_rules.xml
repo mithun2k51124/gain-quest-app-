@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ backup rules.
+     cloud-backup (Google Drive, 25 MB limit): the database only, no progress photos.
+     device-transfer (copying to a new phone, no size limit): everything, photos included. -->
+<data-extraction-rules>
+  <cloud-backup>
+    <include domain="file" path="SQLite/" />
+  </cloud-backup>
+  <device-transfer>
+    <include domain="file" path="." />
+  </device-transfer>
+</data-extraction-rules>
