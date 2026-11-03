@@ -2,6 +2,7 @@ import * as SQLite from 'expo-sqlite';
 import { BODYWEIGHT_EXERCISES } from '../constants/theme';
 import { isBodyweightExercise } from '../constants/equipment';
 import { LEGACY_EXERCISE_NAMES } from '../constants/legacyExerciseNames';
+import { computeStepUpdate, StepReading, StepState, StepUpdate } from '../utils/stepMath';
 
 type DbRunResult = {
   changes: number;
@@ -343,6 +344,13 @@ const MIGRATIONS: ((db: DbLike) => void)[] = [
     ALTER TABLE food_log ADD COLUMN carbs REAL NOT NULL DEFAULT 0;
     ALTER TABLE food_log ADD COLUMN fat REAL NOT NULL DEFAULT 0;
   `),
+  // v11: daily step count (from the phone's step sensor) and a steps goal (0 = not set yet)
+  (db) => db.execSync(`
+    ALTER TABLE daily_logs ADD COLUMN steps INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE goals ADD COLUMN steps_goal INTEGER NOT NULL DEFAULT 0;
+  `),
+  // v12: no default steps goal — test builds of v11 set 8000; clear it so the user picks one
+  (db) => db.execSync(`UPDATE goals SET steps_goal = 0 WHERE steps_goal = 8000;`),
 ];
 
 function runMigrations(db: DbLike): void {
@@ -381,7 +389,9 @@ export interface Goals {
   protein_goal: number;
   calorie_goal: number;
   weight_goal: number;
+  steps_goal: number;
 }
+
 
 export function getGoals(): Goals {
   return getDb().getFirstSync<Goals>('SELECT * FROM goals ORDER BY id DESC LIMIT 1') ||
@@ -391,6 +401,7 @@ export function getGoals(): Goals {
     protein_goal: 0,
     calorie_goal: 0,
     weight_goal: 0,
+    steps_goal: 0,
   };
 }
 
@@ -410,9 +421,10 @@ export function updateGoals(g: Partial<Goals>): void {
 
   db.runSync(
     `INSERT OR REPLACE INTO goals
-     (id, water_goal, protein_goal, calorie_goal, weight_goal, updated_at)
-     VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-    [merged.water_goal, merged.protein_goal, merged.calorie_goal, merged.weight_goal]
+     (id, water_goal, protein_goal, calorie_goal, weight_goal, steps_goal, updated_at)
+     VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+    [merged.water_goal, merged.protein_goal, merged.calorie_goal, merged.weight_goal,
+     merged.steps_goal ?? 0]
   );
   // A raised (or lowered) goal changes whether today's is met
   refreshGoalFlags(todayStr());
@@ -484,6 +496,70 @@ export interface DailyLog {
   protein_goal_reached: number;
   slept_well: number;
   notes: string | null;
+  steps: number;
+}
+
+// ── Steps ───────────────────────────────────────────────────────────────────
+// The step chip reports a running total since reboot. We remember the last total
+// we read (and when), and add the difference to the day's steps.
+export const STEP_LAST_TOTAL_KEY = 'step_last_total';
+export const STEP_LAST_READ_AT_KEY = 'step_last_read_at';
+export const STEP_LAST_BOOT_COUNT_KEY = 'step_last_boot_count';
+
+function numSetting(db: DbLike, key: string): number | null {
+  const v = db.getFirstSync<{ value: string }>('SELECT value FROM settings WHERE key=?', [key])?.value;
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Saves one step-chip reading: compares it with the previous one, adds the new steps to the
+ * day(s) they fell in, and remembers this reading. All in one transaction, so the background
+ * job and the app reading at the same time can't count the same steps twice.
+ * Returns the steps added to today.
+ */
+export function recordStepReading(r: StepReading): { addedToday: number; reason: StepUpdate['reason'] } {
+  const db = getDb();
+  let addedToday = 0;
+  let reason: StepUpdate['reason'] = 'ok';
+  db.withTransactionSync(() => {
+    const prev: StepState = {
+      lastTotal: numSetting(db, STEP_LAST_TOTAL_KEY),
+      lastAt: numSetting(db, STEP_LAST_READ_AT_KEY),
+      lastBootCount: numSetting(db, STEP_LAST_BOOT_COUNT_KEY),
+    };
+    const u = computeStepUpdate(prev, r);
+    reason = u.reason;
+    const today = toDateStr(new Date(r.now));
+    for (const [day, n] of Object.entries(u.perDay)) {
+      db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [day]);
+      db.runSync('UPDATE daily_logs SET steps=steps+? WHERE log_date=?', [n, day]);
+      if (day === today) addedToday += n;
+    }
+    const save = (k: string, v: number | null) =>
+      db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k, v == null ? '' : String(v)]);
+    save(STEP_LAST_TOTAL_KEY, u.next.lastTotal);
+    save(STEP_LAST_READ_AT_KEY, u.next.lastAt);
+    save(STEP_LAST_BOOT_COUNT_KEY, u.next.lastBootCount);
+  });
+  return { addedToday, reason };
+}
+
+/** Adds steps to a day's count (today by default). Ignores zero/negative/non-finite deltas. */
+export function addSteps(delta: number, logDate?: string): void {
+  if (!Number.isFinite(delta) || delta <= 0) return;
+  const db = getDb();
+  const d = logDate || todayStr();
+  db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
+  db.runSync('UPDATE daily_logs SET steps=steps+? WHERE log_date=?', [Math.round(delta), d]);
+}
+
+/** A day's step count (today by default), without creating a log row. */
+export function getSteps(logDate?: string): number {
+  const r = getDb().getFirstSync<{ steps: number }>(
+    'SELECT steps FROM daily_logs WHERE log_date=?', [logDate || todayStr()]);
+  return r?.steps ?? 0;
 }
 
 export function getTodayLog(logDate?: string): DailyLog {

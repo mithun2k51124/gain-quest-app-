@@ -14,6 +14,8 @@ import AIWorkoutLogger from '../components/AIWorkoutLogger';
 import { AnimatedTabBar, TabDef } from '../components/AnimatedTabBar';
 import { initReminders, onReminderTap } from '../utils/reminders';
 import { isSwipeLocked } from '../utils/swipeLock';
+import '../utils/stepTask'; // defines the background step job before Android runs it
+import { ensureStepJob } from '../utils/stepPermission';
 import { useFonts } from 'expo-font';
 import { FONT_ASSETS } from '../constants/fonts';
 
@@ -105,6 +107,7 @@ function RootLayoutInner() {
     try {
       initializeDatabase();
       initReminders();
+      ensureStepJob(); // background step job on only while steps are on and allowed
       const done = getOnboardingComplete();
       setShowOnboarding(!done);
       setReady(true);

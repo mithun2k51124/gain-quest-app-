@@ -16,7 +16,7 @@
 import React, {
   forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState,
 } from 'react';
-import { StyleSheet, View, Text, LayoutChangeEvent, StyleProp, ViewStyle } from 'react-native';
+import { StyleSheet, View, Text, LayoutChangeEvent, StyleProp, ViewStyle, Platform } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Easing, SharedValue, interpolate, makeMutable, measure, runOnJS, scrollTo, useAnimatedReaction,
@@ -390,6 +390,10 @@ const BoardItem = memo(function BoardItem({ itemKey, y, active, ghostReady, lift
 // The glass, name tags, drop slot and the lifted copy
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Android 12 (API 31-32) crashes making a blur of radius 0 (RenderEffect "nativePtr is null"),
+// so there the idle blur is 1 instead — invisible, since the glass is fully faded out when idle.
+const IDLE_BLUR = Platform.OS === 'android' && (Platform.Version === 31 || Platform.Version === 32) ? 1 : 0;
+
 function Glass({ target, lift, isDark, tint }: {
   target: React.RefObject<View | null>; lift: SharedValue<number>; isDark: boolean; tint: string;
 }) {
@@ -403,7 +407,7 @@ function Glass({ target, lift, isDark, tint }: {
     <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, fade]}>
       <BlurView
         style={StyleSheet.absoluteFill}
-        intensity={on ? 34 : 0}
+        intensity={on ? 34 : IDLE_BLUR}
         tint={isDark ? 'dark' : 'light'}
         blurMethod="dimezisBlurViewSdk31Plus"
         blurTarget={target}

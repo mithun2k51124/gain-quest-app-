@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'gain_quest.myapp'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.stepcounter"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}

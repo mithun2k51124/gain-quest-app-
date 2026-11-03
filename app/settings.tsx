@@ -21,6 +21,9 @@ import { HeaderBack } from '../components/HeaderBack';
 import { TITLE_STYLE } from '../constants/fonts';
 import { SheetScroll, SheetInput } from '../components/SheetKeyboard';
 import { RefreshScrollView } from '../components/PullToRefresh';
+import { useTurnOnSteps, StepsGoalModal, formatK } from '../components/StepsWidget';
+import { disableSteps, stepsEnabledSetting, hasActivityPermission } from '../utils/stepPermission';
+import { getStepMode } from '../modules/step-counter';
 
 // Option generators
 const range = (start: number, end: number, step = 1) => {
@@ -45,9 +48,16 @@ export default function SettingsScreen() {
   const [profilePic, setProfilePic] = useState<string | null>(null);
   const [editProfileVisible, setEditProfileVisible] = useState(false);
   const [editNameText, setEditNameText] = useState('');
+  const stepsSupported = getStepMode() !== 'none';
+  const [stepsOn, setStepsOn] = useState(false);
+  const [stepsGoalOpen, setStepsGoalOpen] = useState(false);
+  const turnOnSteps = useTurnOnSteps();
 
   const load = useCallback(() => {
     setGoals(getGoals());
+    // On only if turned on here AND the permission is still allowed in phone settings
+    if (stepsEnabledSetting()) hasActivityPermission().then(setStepsOn);
+    else setStepsOn(false);
     setNameVal(getSetting('name', 'Athlete'));
     setProfilePic(getSetting('profile_pic', '') || null);
   }, []);
@@ -138,6 +148,18 @@ export default function SettingsScreen() {
     weight:   { opts: WEIGHT_OPTS,  key: 'weight_goal' },
   };
 
+  const toggleSteps = async () => {
+    if (stepsOn) {
+      await disableSteps();
+      setStepsOn(false);
+    } else {
+      const on = await turnOnSteps();
+      setStepsOn(on);
+      // No default goal: ask for one right after turning steps on
+      if (on && !(getGoals().steps_goal > 0)) setTimeout(() => setStepsGoalOpen(true), 400);
+    }
+  };
+
   const curModal = modal ? (modalOptions as any)[modal] : null;
 
   return (
@@ -208,8 +230,37 @@ export default function SettingsScreen() {
               color={C.water}
               icon="scale-outline"
               onPress={() => setModal('weight')} />
+            {stepsSupported && (
+              <SelectBtn label="Steps Goal"
+                value={merged.steps_goal > 0 ? `${formatK(merged.steps_goal)} steps / day` : 'Not set'}
+                color={C.teal}
+                icon="footsteps-outline"
+                onPress={() => setStepsGoalOpen(true)} />
+            )}
           </View>
         </Card>
+
+        {/* ── Steps ────────────────────────────────────────────────────── */}
+        {stepsSupported && (
+          <>
+            <SectionHeader title="Steps" icon="footsteps-outline" />
+            <Card accent={C.teal}>
+              <View style={styles.section}>
+                <View style={styles.prefRow}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <Text style={styles.prefLabel}>Step tracking</Text>
+                    <Text style={styles.prefSub}>
+                      {getStepMode() === 'chip'
+                        ? "Counts steps with your phone's step sensor, even when the app is closed"
+                        : "Counts steps with your phone's motion sensor (shows a small notification while counting)"}
+                    </Text>
+                  </View>
+                  <Toggle value={stepsOn} onToggle={toggleSteps} />
+                </View>
+              </View>
+            </Card>
+          </>
+        )}
 
         {/* ── Preferences ──────────────────────────────────────────────── */}
         <SectionHeader title="Preferences" icon="settings-outline" />
@@ -244,6 +295,9 @@ export default function SettingsScreen() {
         </Card>
 
       </RefreshScrollView>
+
+      <StepsGoalModal visible={stepsGoalOpen} current={merged.steps_goal || 0}
+        onClose={() => setStepsGoalOpen(false)} onSaved={() => setGoals(getGoals())} />
 
       {/* Picker modal for any goal */}
       {modal && curModal && (

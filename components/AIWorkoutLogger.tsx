@@ -138,27 +138,13 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   const successOpacity  = useRef(new Animated.Value(0)).current;
   const inputRef        = useRef<TextInput>(null);
 
-  // Eager microphone permission check
+  // Only CHECK the microphone permission here. It's asked for when the user opens the voice
+  // logger or taps the mic, never on app start.
   useEffect(() => {
     if (!VOICE_AVAILABLE) return;
-    (async () => {
-      try {
-        const existing = await SpeechModule.getPermissionsAsync();
-        if (existing.granted) {
-          setHasPermission(true);
-        } else if (existing.canAskAgain !== false) {
-          const { granted } = await SpeechModule.requestPermissionsAsync();
-          setHasPermission(granted);
-        }
-      } catch {
-        try {
-          const { granted } = await SpeechModule.requestPermissionsAsync();
-          setHasPermission(granted);
-        } catch {
-          setHasPermission(false);
-        }
-      }
-    })();
+    SpeechModule.getPermissionsAsync()
+      .then((p: { granted: boolean }) => setHasPermission(p.granted))
+      .catch(() => setHasPermission(false));
   }, []);
 
   // ── Voice events ────────────────────────────────────────────────────────────
