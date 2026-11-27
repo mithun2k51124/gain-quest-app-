@@ -10,7 +10,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { VictoryChart, VictoryLine, VictoryAxis,
          VictoryTheme, VictoryBar, VictoryArea } from 'victory-native';
 import {
-  getWeeklyStats, getLastNDaysLogs,
+  getWeeklyStats, getLastNDaysLogs, getDaysSinceFirstUse, startOfWeek,
   getGoals, getMuscleTracker,
   todayStr, toDateStr, DailyLog, Goals,
   addProgressPhoto, getProgressPhotos, getProgressPhotoDates,
@@ -38,7 +38,8 @@ import * as ImageManipulator from 'expo-image-manipulator';
 const { width: SW } = Dimensions.get('window');
 type Tab = 'Overview' | 'Nutrition' | 'Workouts' | 'Progress';
 
-const DAY_LABELS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+// Weeks start on Monday, as on Home and in the streak
+const DAY_LABELS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
 function formatDateLabel(dateStr: string): string {
@@ -84,6 +85,7 @@ export default function AnalyticsScreen() {
   const [modalPhotos, setModalPhotos] = useState<ProgressPhoto[]>([]);
   const [modalDay, setModalDay] = useState<string>('');
   const [activeModalIdx, setActiveModalIdx] = useState<number>(0);
+  const [consistencyDays, setConsistencyDays] = useState(0);   // calendar days the 30-day % is out of
 
   const styles = makeStyles(C, isDark);
 
@@ -99,6 +101,7 @@ export default function AnalyticsScreen() {
   const loadAll = useCallback(() => {
     setWeekly(getWeeklyStats());
     setLogs(getLastNDaysLogs(30));
+    setConsistencyDays(getDaysSinceFirstUse(30));
     setMuscles(getMuscleTracker());
     setGoals(getGoals());
     setAllPRs(getAllPRs());
@@ -246,8 +249,10 @@ export default function AnalyticsScreen() {
                     { icon: 'restaurant-outline', label: 'Protein', key: 'protein_goal_reached', color: C.protein },
                     { icon: 'barbell-outline', label: 'Workout', key: 'workout_completed', color: C.purple },
                   ].map(({ icon, label, key, color }) => {
+                    // Out of every calendar day in the window (since first use, up to 30),
+                    // not just the days the app happened to be opened
                     const done = logs.filter(l => (l as any)[key]).length;
-                    const pct  = logs.length ? done / logs.length : 0;
+                    const pct  = consistencyDays ? done / consistencyDays : 0;
                     return (
                       <View key={key} style={{ marginBottom: 14 }}>
                         <View style={styles.consRow}>
@@ -458,15 +463,14 @@ function DayCalendarNav({
   const activeSet = new Set(activeDates);
   const today = todayStr();
 
-  // 7 days of the selected week (Sunday to Saturday)
+  // 7 days of the selected week (Monday to Sunday)
   const getWeekDays = (dateStr: string) => {
     try {
-      const d = new Date(dateStr + 'T00:00:00');
-      const dow = d.getDay(); // 0=Sun
+      const monday = startOfWeek(new Date(dateStr + 'T00:00:00'));
       const days = [];
-      for (let i = -dow; i < 7 - dow; i++) {
-        const nd = new Date(d);
-        nd.setDate(d.getDate() + i);
+      for (let i = 0; i < 7; i++) {
+        const nd = new Date(monday);
+        nd.setDate(monday.getDate() + i);
         days.push(toDateStr(nd));
       }
       return days;
@@ -478,7 +482,7 @@ function DayCalendarNav({
 
   // Month navigation & days
   const { year, month } = calMonth;
-  const firstDay = new Date(year, month, 1).getDay();
+  const firstDay = (new Date(year, month, 1).getDay() + 6) % 7;   // Monday-first grid
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const calCells: (string | null)[] = Array(firstDay).fill(null);
   for (let d = 1; d <= daysInMonth; d++) {
@@ -626,7 +630,7 @@ function DayCalendarNav({
             {/* Day Header Row */}
             <View style={{ flexDirection: 'row', justifyContent: 'space-around', marginBottom: 8 }}>
               {DAY_LABELS.map((l, i) => (
-                <Text key={i} style={{ width: 36, textAlign: 'center', fontSize: 11, color: i === 0 ? C.red : C.muted, fontWeight: '700' }}>
+                <Text key={i} style={{ width: 36, textAlign: 'center', fontSize: 11, color: i === 6 ? C.red : C.muted, fontWeight: '700' }}>
                   {l}
                 </Text>
               ))}

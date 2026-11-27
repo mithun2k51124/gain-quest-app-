@@ -9,6 +9,23 @@ export interface ParsedFoodItem {
   food_name: string;
   protein: number;
   calories: number;
+  /** The values are a guess (food not found, or the database had no numbers): check before saving. */
+  estimate?: boolean;
+}
+
+/** GET a JSON document, giving up after `ms` (body included). Null on any failure. */
+async function fetchJson(url: string, ms: number, headers?: Record<string, string>): Promise<any | null> {
+  if (ms <= 0) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    const res = await fetch(url, { headers, signal: controller.signal });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface AIWorkoutResult {
@@ -155,6 +172,29 @@ const STAPLE_NUTRITION: Record<string, StapleFoodInfo> = {
   'sandwich': { cal: 320, prot: 15, unitName: 'sandwich' },
 };
 
+// Most specific first ('egg whites' before 'egg'), matched as whole words ('eggplant' is not an egg)
+const STAPLE_PATTERNS = Object.keys(STAPLE_NUTRITION)
+  .sort((a, b) => b.length - a.length)
+  .map(key => ({ key, re: new RegExp(`\\b${key}\\b`) }));
+
+function matchStaple(text: string): { key: string; info: StapleFoodInfo } | null {
+  const hit = STAPLE_PATTERNS.find(p => p.re.test(text));
+  return hit ? { key: hit.key, info: STAPLE_NUTRITION[hit.key] } : null;
+}
+
+// "30g protein", "30 grams of protein" — a unit is required: "2 protein bars" is not 2 g of protein
+const PROTEIN_TOTAL = /(?:\bwith\s+)?(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?protein\b/i;
+const CALORIE_TOTAL = /(?:\bwith\s+)?(\d+)\s*(?:kcal|cals?|calories)\b/i;
+
+/** Scale the items so they add up to a total the user stated (the items are what gets saved). */
+function scaleTo(items: ParsedFoodItem[], field: 'protein' | 'calories', total: number): void {
+  const sum = items.reduce((s, i) => s + i[field], 0);
+  items.forEach(item => {
+    const share = sum > 0 ? item[field] / sum : 1 / items.length;
+    item[field] = field === 'protein' ? Number((total * share).toFixed(1)) : Math.round(total * share);
+  });
+}
+
 /**
  * Extract nutrition data without an API key using on-device rules + public internet lookup
  */
@@ -165,14 +205,18 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
   let userProt: number | null = null;
   let userCals: number | null = null;
 
-  const protMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:g|grams)?\s*(?:of\s*)?protein/i);
+  const protMatch = lower.match(PROTEIN_TOTAL);
   if (protMatch) userProt = parseFloat(protMatch[1]);
 
-  const calMatch = lower.match(/(\d+)\s*(?:kcal|cals|calories)/i);
+  const calMatch = lower.match(CALORIE_TOTAL);
   if (calMatch) userCals = parseInt(calMatch[1], 10);
 
-  // Split into individual food segments
+  // Split into individual food segments (the stated totals aren't foods: take them out first)
   const segments = lower
+    .replace(PROTEIN_TOTAL, ' ')
+    .replace(CALORIE_TOTAL, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
     .replace(/^i\s+(?:ate|had|eaten|have|drank|logged)\s+/i, '')
     .replace(/^(?:ate|had|drank|logged|eating|have)\s+/i, '')
     .split(/\s*(?:,\s*(?:and\s*)?|and\s+|\+\s*|\bthen\s+)/);
@@ -205,8 +249,10 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
 
     // Match against staple food table
     let matched = false;
-    for (const [key, info] of Object.entries(STAPLE_NUTRITION)) {
-      if (seg.includes(key)) {
+    const staple = matchStaple(seg);
+    if (staple) {
+      const { key, info } = staple;
+      {
         let cal = 0;
         let prot = 0;
         let displayName = '';
@@ -219,7 +265,12 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
         } else {
           cal = Math.round(info.cal * qty);
           prot = Number((info.prot * qty).toFixed(1));
-          displayName = `${qty > 1 ? qty + ' ' : ''}${capitalizeWords(info.unitName || key)}`;
+          // Named after the food, with the portion when it's a separate unit: '2 Eggs', 'Greek Yogurt (1 cup)'
+          const unit = info.unitName ?? '';
+          const unitIsFood = !unit || key.includes(unit.split(' ')[0]) || unit.includes(key);
+          displayName = unitIsFood
+            ? `${qty > 1 ? qty + ' ' : ''}${capitalizeWords(qty > 1 && unit ? unit : key)}`
+            : `${capitalizeWords(key)} (${qty} ${unit})`;
         }
 
         items.push({
@@ -228,7 +279,6 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
           calories: cal,
         });
         matched = true;
-        break;
       }
     }
 
@@ -240,57 +290,49 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
         .trim();
 
       if (cleanTerm.length >= 2) {
-        try {
-          const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 4000);
-          const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(cleanTerm)}&search_simple=1&action=process&json=1`;
-          const res = await fetch(url, {
-            headers: { 'User-Agent': 'GainQuest - Mobile - 1.0' },
-            signal: controller.signal,
+        const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(cleanTerm)}&search_simple=1&action=process&json=1`;
+        const data = await fetchJson(url, 4000, { 'User-Agent': 'GainQuest - Mobile - 1.0' });
+        const product = data?.products?.[0];
+        if (product && product.nutriments) {
+          const n = product.nutriments;
+          const kcalRaw = n['energy-kcal_100g'] ?? n['energy-kcal'];
+          const protRaw = n.proteins_100g ?? n.proteins;
+          // Missing numbers get a placeholder, flagged so the user checks it
+          const kcal100 = Number(kcalRaw ?? 100);
+          const prot100 = Number(protRaw ?? 5);
+          const portionGrams = customGrams || 100;
+
+          items.push({
+            food_name: `${capitalizeWords(product.product_name || cleanTerm)} (${portionGrams}g)`,
+            protein: Number(((prot100 * portionGrams) / 100).toFixed(1)),
+            calories: Math.round((kcal100 * portionGrams) / 100),
+            estimate: kcalRaw === undefined || protRaw === undefined || isNaN(kcal100) || isNaN(prot100),
           });
-          clearTimeout(tId);
-
-          if (res.ok) {
-            const data = await res.json();
-            const product = data.products?.[0];
-            if (product && product.nutriments) {
-              const kcal100 = Number(product.nutriments['energy-kcal_100g'] ?? product.nutriments['energy-kcal'] ?? 100);
-              const prot100 = Number(product.nutriments.proteins_100g ?? product.nutriments.proteins ?? 5);
-              const portionGrams = customGrams || 100;
-
-              items.push({
-                food_name: `${capitalizeWords(product.product_name || cleanTerm)} (${portionGrams}g)`,
-                protein: Number(((prot100 * portionGrams) / 100).toFixed(1)),
-                calories: Math.round((kcal100 * portionGrams) / 100),
-              });
-              matched = true;
-            }
-          }
-        } catch (_) {}
+          matched = true;
+        }
       }
 
       if (!matched && cleanTerm.length >= 2) {
-        // Fallback generic estimate
+        // Not found anywhere: a placeholder the user is asked to check
         items.push({
           food_name: capitalizeWords(cleanTerm),
           protein: 5,
           calories: 150,
+          estimate: true,
         });
       }
     }
   }
 
-  // If user provided exact totals, override or distribute them
+  // A total the user stated wins: the items are scaled to add up to it, so what's shown is what's saved
   if (items.length > 0) {
-    if (userProt !== null && items.length === 1) {
-      items[0].protein = userProt;
-    }
-    if (userCals !== null && items.length === 1) {
-      items[0].calories = userCals;
-    }
+    if (userProt !== null) scaleTo(items, 'protein', userProt);
+    if (userCals !== null) scaleTo(items, 'calories', userCals);
+    // A stated number replaces the guess
+    if (userProt !== null && userCals !== null) items.forEach(i => { i.estimate = false; });
 
-    const totalProtein = userProt !== null ? userProt : Number(items.reduce((s, i) => s + i.protein, 0).toFixed(1));
-    const totalCalories = userCals !== null ? userCals : items.reduce((s, i) => s + i.calories, 0);
+    const totalProtein = Number(items.reduce((s, i) => s + i.protein, 0).toFixed(1));
+    const totalCalories = items.reduce((s, i) => s + i.calories, 0);
 
     return {
       intent: 'nutrition',
@@ -298,7 +340,7 @@ async function parseNutritionFree(raw: string): Promise<AINutritionResult | null
       totalProtein,
       totalCalories,
       raw,
-      confidence: 'high',
+      confidence: items.some(i => i.estimate) ? 'low' : 'high',
     };
   }
 
@@ -315,18 +357,18 @@ async function fetchLiveAnswer(query: string): Promise<{ answer: string; topic: 
     .replace(/[?!.]+$/, '')
     .trim();
 
+  // Every request gives up after 4 s, and the whole answer after ~12 s (slow mobile data)
+  const deadline = Date.now() + 12000;
+  const budget = () => Math.min(4000, deadline - Date.now());
+  const WIKI_HEADERS = { 'User-Agent': 'GainQuestFitness/1.0 (fitness assistant)' };
+
   // 1. Wikipedia Search API with Auto-Suggestion & Intro Extraction
   try {
     async function searchWiki(term: string) {
-      try {
-        const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(term)}&srinfo=suggestion&format=json&origin=*&srlimit=6`;
-        const res = await fetch(url, { headers: { 'User-Agent': 'GainQuestFitness/1.0 (fitness assistant)' } });
-        if (!res.ok) return { hits: [] as any[], suggestion: null as string | null };
-        const d = await res.json();
-        return { hits: (d.query?.search || []) as any[], suggestion: (d.query?.searchinfo?.suggestion || null) as string | null };
-      } catch {
-        return { hits: [] as any[], suggestion: null as string | null };
-      }
+      const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(term)}&srinfo=suggestion&format=json&origin=*&srlimit=6`;
+      const d = await fetchJson(url, budget(), WIKI_HEADERS);
+      if (!d) return { hits: [] as any[], suggestion: null as string | null };
+      return { hits: (d.query?.search || []) as any[], suggestion: (d.query?.searchinfo?.suggestion || null) as string | null };
     }
 
     let { hits, suggestion } = await searchWiki(clean || query);
@@ -380,12 +422,12 @@ async function fetchLiveAnswer(query: string): Promise<{ answer: string; topic: 
     unique.sort((a, b) => scoreHit(b) - scoreHit(a));
 
     for (const h of unique.slice(0, 4)) {
+      if (budget() <= 0) break;
       // Try explaintext intro API
       try {
         const extUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles=${encodeURIComponent(h.title)}&format=json&origin=*`;
-        const extRes = await fetch(extUrl, { headers: { 'User-Agent': 'GainQuestFitness/1.0 (fitness assistant)' } });
-        if (extRes.ok) {
-          const data = await extRes.json();
+        const data = await fetchJson(extUrl, budget(), WIKI_HEADERS);
+        if (data) {
           const pages = data.query?.pages || {};
           const pId = Object.keys(pages)[0];
           if (pId && pId !== '-1') {
@@ -403,9 +445,8 @@ async function fetchLiveAnswer(query: string): Promise<{ answer: string; topic: 
       // Fallback to Wikipedia REST summary API
       try {
         const sumUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(h.title)}`;
-        const sumRes = await fetch(sumUrl, { headers: { 'User-Agent': 'GainQuestFitness/1.0 (fitness assistant)' } });
-        if (sumRes.ok) {
-          const sum = await sumRes.json();
+        const sum = await fetchJson(sumUrl, budget(), WIKI_HEADERS);
+        if (sum) {
           if (sum.type !== 'disambiguation' && sum.extract && sum.extract.trim().length > 50) {
             return {
               topic: sum.title || h.title,
@@ -419,14 +460,11 @@ async function fetchLiveAnswer(query: string): Promise<{ answer: string; topic: 
 
   // 2. DuckDuckGo Instant Answer API Fallback
   try {
-    const controller = new AbortController();
-    const tId = setTimeout(() => controller.abort(), 4000);
     const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(clean || query)}&format=json&no_html=1&skip_disambig=1`;
-    const res = await fetch(ddgUrl, { signal: controller.signal });
-    clearTimeout(tId);
+    // DuckDuckGo still gets a short try even when Wikipedia used up the budget
+    const data = await fetchJson(ddgUrl, Math.max(budget(), 2500));
 
-    if (res.ok) {
-      const data = await res.json();
+    if (data) {
       if (data.AbstractText && data.AbstractText.trim().length > 40) {
         return {
           topic: data.Heading || clean || query,
@@ -770,7 +808,15 @@ async function processWithFreeEngine(raw: string): Promise<AIUnifiedResult> {
     lower.includes('recommend') || lower.includes('best exercises') || lower.includes('kind of exercise') ||
     lower.includes('difference between');
 
-  // 1. Try Workout Parsing First (only if NOT a question)
+  // 1. Clearly food ("ate brown rice", "2 eggs and toast"): nutrition first, so a food word that
+  //    happens to contain an exercise fragment never turns into a workout
+  const looksLikeFood = /^(?:i\s+)?(?:ate|eaten|eating|drank|drinking)\b/.test(lower) || matchStaple(lower) !== null;
+  if (!isQuestion && looksLikeFood) {
+    const nutritionRes = await parseNutritionFree(raw);
+    if (nutritionRes && nutritionRes.items.length > 0) return nutritionRes;
+  }
+
+  // 2. Try Workout Parsing (only if NOT a question)
   if (!isQuestion) {
     const workout = parseWorkoutText(raw);
     if (workout.exercises.length > 0 && workout.exercises.some(e => e.muscleGroup !== 'Other' || e.sets > 1 || e.reps > 0 || e.weight > 0)) {
@@ -783,7 +829,7 @@ async function processWithFreeEngine(raw: string): Promise<AIUnifiedResult> {
     }
   }
 
-  // 2. Try Nutrition Parsing
+  // 3. Try Nutrition Parsing
   const foodKeywords = [
     'ate', 'eat', 'eaten', 'having', 'food', 'meal', 'egg', 'eggs', 'chicken',
     'rice', 'bread', 'oats', 'oatmeal', 'protein', 'calories', 'kcal', 'shake',
@@ -791,7 +837,8 @@ async function processWithFreeEngine(raw: string): Promise<AIUnifiedResult> {
     'pasta', 'paneer', 'whey', 'snack', 'drank', 'drink', 'curd', 'yogurt'
   ];
 
-  if (foodKeywords.some(k => lower.includes(k))) {
+  // Whole words only: 'eat' must not match 'creatine'. A question is answered, never logged as food.
+  if (!isQuestion && foodKeywords.some(k => new RegExp(`\\b${k}\\b`).test(lower))) {
     const nutritionRes = await parseNutritionFree(raw);
     if (nutritionRes && nutritionRes.items.length > 0) {
       return nutritionRes;

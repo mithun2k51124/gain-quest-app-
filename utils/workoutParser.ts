@@ -119,6 +119,19 @@ const ALIASES: Record<string, string> = {
   'overhead extension':'Overhead Tricep Extension',
 };
 
+// Longest first, matched as whole words: 'incline bench' beats 'bench', and 'row' never matches 'brown'
+const ALIAS_PATTERNS = Object.keys(ALIASES)
+  .sort((a, b) => b.length - a.length)
+  .map(alias => ({ alias, re: new RegExp(`(?:^|[^a-z])${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z])`) }));
+
+export const LB_TO_KG = 0.45359237;
+
+/** The whole app stores and compares kilograms: pounds are converted (to the nearest 0.5 kg). */
+export function toKg(weight: number, unit: string): number {
+  if (!/^lbs?$/i.test(unit)) return weight;
+  return Math.round(weight * LB_TO_KG * 2) / 2;
+}
+
 function resolveExercise(raw: string): { name: string; muscle: string } | null {
   const lower = raw.trim().toLowerCase();
 
@@ -132,8 +145,8 @@ function resolveExercise(raw: string): { name: string; muscle: string } | null {
 
   // Spoken shortcuts ("bench", "rdl", "ohp")
   if (ALIASES[lower]) return resolved(ALIASES[lower]);
-  for (const [alias, name] of Object.entries(ALIASES)) {
-    if (lower.includes(alias)) return resolved(name);
+  for (const { alias, re } of ALIAS_PATTERNS) {
+    if (re.test(lower)) return resolved(ALIASES[alias]);
   }
 
   // The longest catalog name contained in the text ("did barbell hip thrust 100kg")
@@ -180,6 +193,7 @@ function normalizeText(text: string): string {
     .replace(/\bkilograms?\b/g, 'kg')
     .replace(/\bkilos?\b/g, 'kg')
     .replace(/\bpounds?\b/g, 'lbs')
+    .replace(/(\d)\s*lb\b/g, '$1 lbs')
     .replace(/\brepetitions?\b/g, 'reps')
     .replace(/\brep\b/g, 'reps')
     .replace(/\bby\b/g, 'x')
@@ -211,13 +225,13 @@ export function parseWorkoutText(input: string): ParseResult {
     let sets: number | null = null;
     let reps: number | null = null;
     let weight: number | null = null;
-    let unit: 'kg' | 'lbs' = 'kg';
+    const unit = 'kg' as const;
 
-    // 1. Extract weight + unit: e.g. "80kg" or "100 kg" or "150 lbs"
+    // 1. Extract weight + unit: e.g. "80kg" or "100 kg" or "150 lbs" (pounds become kg)
     const weightMatch = s.match(/(\d+(?:\.\d+)?)\s*(kg|lbs)/i);
+    const typedWeight = weightMatch ? parseFloat(weightMatch[1]) : null;   // as written, before conversion
     if (weightMatch) {
-      weight = parseFloat(weightMatch[1]);
-      unit = weightMatch[2].toLowerCase() as 'kg' | 'lbs';
+      weight = toKg(parseFloat(weightMatch[1]), weightMatch[2]);
     }
 
     // 2. Pattern: "N sets M reps" or "M reps N sets"
@@ -256,7 +270,7 @@ export function parseWorkoutText(input: string): ParseResult {
     if (sets && !reps) {
       const nums = [...s.matchAll(/\b\d+\b/g)].map(m => parseInt(m[0]));
       for (const num of nums) {
-        if (num !== sets && (!weight || num !== Math.round(weight))) {
+        if (num !== sets && (!typedWeight || num !== Math.round(typedWeight))) {
           reps = num;
           break;
         }

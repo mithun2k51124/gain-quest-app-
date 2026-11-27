@@ -14,7 +14,7 @@ import * as Haptics from 'expo-haptics';
 import { useTheme } from '../contexts/ThemeContext';
 import {
   getWorkoutPlanExercises, getExerciseLogsSince, getLastExerciseLog, isRepsOnly, addCustomExercise,
-  logWorkoutSession, updateDailyLog, updateStreak, toDateStr, todayStr,
+  logWorkoutSession, updateDailyLog, updateStreak, toDateStr, todayStr, weekdayName,
 } from '../db/database';
 import { EXERCISE_CATALOG, CatalogExercise, findExercise, catalogName } from '../constants/exerciseCatalog';
 import { POOLS, PatternKey } from '../constants/exercisePools';
@@ -85,7 +85,7 @@ function exercisesFor(group: string): CatalogExercise[] {
 }
 
 const daysAgo = (n: number) => { const d = new Date(); d.setDate(d.getDate() - n); return toDateStr(d); };
-const dayName = () => new Date().toLocaleDateString('en-US', { weekday: 'long' });
+const dayName = () => weekdayName();
 
 // Exercises added but not saved yet outlive the sheet, so closing it by accident loses nothing
 let unsaved: { date: string; entries: TapEntry[] } = { date: '', entries: [] };

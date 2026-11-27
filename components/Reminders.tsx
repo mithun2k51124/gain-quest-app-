@@ -62,10 +62,14 @@ export function RemindersWidget({ log, goals, refreshKey, onEdit, onTurnOn }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey, log]);
 
-  const todaysPlan = useMemo(
-    () => getWorkoutPlans().find(p => p.day_of_week === DAY_NAMES[new Date().getDay()]),
-    [refreshKey]
-  );
+  const { todaysPlan, hasPlan } = useMemo(() => {
+    const plans = getWorkoutPlans();
+    return {
+      todaysPlan: plans.find(p => p.day_of_week === DAY_NAMES[new Date().getDay()]),
+      hasPlan: plans.some(p => p.muscle_groups !== 'Rest'),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
 
   if (!enabled) {
     return (
@@ -87,7 +91,8 @@ export function RemindersWidget({ log, goals, refreshKey, onEdit, onTurnOn }: {
   const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
   const rows = today.map(r => {
     const done = isReminderDone(r, log, goals, taken);
-    const rest = r.kind === 'workout' && (!todaysPlan || todaysPlan.muscle_groups === 'Rest');
+    // With no plan at all, workout reminders fire every chosen day (see utils/reminders.ts)
+    const rest = r.kind === 'workout' && hasPlan && (!todaysPlan || todaysPlan.muscle_groups === 'Rest');
     return { r, done, rest, past: r.hour * 60 + r.minute < nowMin };
   });
   const nextId = rows.find(x => !x.done && !x.rest && !x.past)?.r.id;

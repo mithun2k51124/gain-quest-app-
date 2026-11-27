@@ -141,7 +141,8 @@ export default function OnboardingModal({ visible, onComplete }: Props) {
       animationType="fade"
       transparent
       statusBarTranslucent
-      onRequestClose={handleSave}
+      // Android Back steps back through the setup; it never finishes it with blank goals
+      onRequestClose={() => { if (step > 0) goBack(); }}
     >
       <View style={styles.overlay}>
         {/* ── Backdrop ────────────────────────────────────────────── */}

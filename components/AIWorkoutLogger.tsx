@@ -12,7 +12,7 @@ import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../contexts/ThemeContext';
-import { ParsedExercise } from '../utils/workoutParser';
+import { ParsedExercise, toKg } from '../utils/workoutParser';
 import {
   queryFitnessAI,
   ParsedFoodItem,
@@ -465,7 +465,9 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   const commitWorkout = () => {
     const today = todayStr();
     const muscleGroups = [...new Set(workoutExercises.map(p => p.muscleGroup))].join(',');
-    logWorkoutSession(today, muscleGroups, 'Logged via AI', workoutExercises);
+    // Everything is stored in kg: a weight switched to lbs on this screen is converted here
+    const inKg = workoutExercises.map(e => ({ ...e, weight: toKg(e.weight, e.unit), unit: 'kg' as const }));
+    logWorkoutSession(today, muscleGroups, 'Logged via AI', inKg);
     updateDailyLog(today, { workout_completed: 1 });
     updateStreak();
     setSuccessInfo({
@@ -517,7 +519,9 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   };
 
   const updateNutritionField = (index: number, field: keyof ParsedFoodItem, value: any) => {
-    setNutritionItems(prev => prev.map((item, idx) => idx === index ? { ...item, [field]: value } : item));
+    // Typing in a value means it's no longer a guess
+    const checked = field === 'protein' || field === 'calories' ? { estimate: false } : {};
+    setNutritionItems(prev => prev.map((item, idx) => idx === index ? { ...item, [field]: value, ...checked } : item));
   };
 
   const removeNutritionItem = (index: number) => {
@@ -926,7 +930,7 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                 <View style={s.macroSummaryBar}>
                   <View style={s.macroCol}>
                     <Text style={s.macroNum}>
-                      {nutritionItems.reduce((acc, c) => acc + (Number(c.protein) || 0), 0)}g
+                      {Math.round(nutritionItems.reduce((acc, c) => acc + (Number(c.protein) || 0), 0) * 10) / 10}g
                     </Text>
                     <Text style={s.macroLbl}>PROTEIN</Text>
                   </View>
@@ -978,6 +982,14 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                           />
                         </View>
                       </View>
+                      {food.estimate && (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 }}>
+                          <Ionicons name="alert-circle-outline" size={14} color={C.orange} />
+                          <Text style={{ flex: 1, fontSize: 12, color: C.orange }}>
+                            Rough guess: this food wasn't found. Check the numbers before saving.
+                          </Text>
+                        </View>
+                      )}
                     </View>
                   ))}
                 </ScrollView>

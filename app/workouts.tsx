@@ -43,6 +43,8 @@ import {
   WorkoutPlanExercise,
   MuscleEntry,
   ExerciseLog,
+  weekdayName,
+  deleteExerciseLog,
 } from '../db/database';
 import { Card, Btn, MuscleTag, SectionHeader, EmptyState } from '../components/ui';
 import BodyAnatomy from '../components/BodyAnatomy';
@@ -86,14 +88,14 @@ function isDateStr(s: string): boolean {
 /** Today's planned exercises, minus any skipped with the trash on their Log card. */
 function todaysPlan(): WorkoutPlanExercise[] {
   const skipped = new Set(getSkippedExercises());
-  return getWorkoutPlanExercises(new Date().toLocaleDateString('en-US', { weekday: 'long' }))
+  return getWorkoutPlanExercises(weekdayName())
     .filter(e => !skipped.has(e.exercise_name));
 }
 
 /** One logged set as the Log tab shows it. */
-interface LoggedSet { name: string; muscle: string; sets: number; reps: number; weight: number }
+interface LoggedSet { id: number; name: string; muscle: string; sets: number; reps: number; weight: number }
 const loggedOn = (date: string): LoggedSet[] => getExercisesForDate(date).map(l => ({
-  name: l.exercise_name, muscle: l.muscle_group, sets: l.sets, reps: l.reps, weight: l.weight,
+  id: l.id, name: l.exercise_name, muscle: l.muscle_group, sets: l.sets, reps: l.reps, weight: l.weight,
 }));
 
 const dayDiff = (from: string, to: string) =>
@@ -473,13 +475,14 @@ const MUSCLE_DISTINCT_COLORS: Record<string, string> = {
 };
 
 function MuscleGroupAccordion({
-  muscle, exercises, loggedSets, onLog, onDelete, expandAll,
+  muscle, exercises, loggedSets, onLog, onDelete, onRemoveSet, expandAll,
 }: {
   muscle: string;
   exercises: WorkoutPlanExercise[];
   loggedSets: LoggedSet[];
   onLog: (exName: string, s: number, r: number, w: number) => void;
   onDelete: (id: number) => void;
+  onRemoveSet?: (set: LoggedSet) => void;
   expandAll?: boolean;
 }) {
   const { C } = useTheme();
@@ -593,6 +596,7 @@ function MuscleGroupAccordion({
               onLog={(s, r, w) => onLog(ex.exercise_name, s, r, w)}
               loggedSets={loggedSets.filter(s => s.name === ex.exercise_name)}
               onDelete={() => onDelete(ex.id)}
+              onRemoveSet={onRemoveSet}
             />
           ))}
         </>
@@ -660,12 +664,14 @@ function ExerciseLogCard({
   ex,
   onLog,
   loggedSets,
-  onDelete
+  onDelete,
+  onRemoveSet,
 }: {
   ex: WorkoutPlanExercise;
   onLog: (s: number, r: number, w: number) => void;
   loggedSets: LoggedSet[];
   onDelete?: () => void;
+  onRemoveSet?: (set: LoggedSet) => void;
 }) {
   const { C } = useTheme();
   const styles = makeStyles(C);
@@ -780,14 +786,20 @@ function ExerciseLogCard({
         {loggedSets.length > 0 && (
           <View style={{ marginBottom: 14 }}>
             {loggedSets.map((s, i) => (
-              <View key={i} style={styles.doneRow}>
+              <View key={s.id} style={styles.doneRow}>
                 <View style={[styles.doneTick, { backgroundColor: muscleColor + '22' }]}>
                   <Ionicons name="checkmark" size={13} color={muscleColor} />
                 </View>
-                <Text style={{ color: C.text, fontSize: 14 }}>
+                <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
                   Set {i + 1}:  <Text style={{ fontWeight: '700' }}>{s.reps}</Text> reps
                   {!repsOnly && <> @ <Text style={{ fontWeight: '700' }}>{s.weight}</Text> kg</>}
                 </Text>
+                {onRemoveSet && (
+                  <TouchableOpacity onPress={() => onRemoveSet(s)} hitSlop={8} style={{ paddingHorizontal: 4 }}
+                    accessibilityLabel={`Delete set ${i + 1}`}>
+                    <Ionicons name="close-circle-outline" size={18} color={C.muted} />
+                  </TouchableOpacity>
+                )}
               </View>
             ))}
           </View>
@@ -946,6 +958,8 @@ export default function WorkoutsScreen() {
   const dateTyped = useRef(false);   // a date typed in stays; otherwise the log follows today
   const setSessionDate = (d: string, typed: boolean) => {
     if (typed) dateTyped.current = true;
+    // A different day is a different session: the next set starts a new one on that date
+    if (d !== sessionDateRef.current) setSessionId(null);
     sessionDateRef.current = d;
     setSessionDateState(d);
     if (isDateStr(d)) setExercises(loggedOn(d));
@@ -1035,8 +1049,8 @@ export default function WorkoutsScreen() {
     let currentSessionId = sessionId;
 
     if (!currentSessionId) {
-      const mgs = Array.from(new Set(todaysExercises.map(e => e.muscle_group))).join(', ');
-      currentSessionId = createWorkoutSession(sessionDate, mgs || 'Mixed', sessionNotes);
+      // Labelled with what's actually logged; each new set updates it (see syncSessionMuscles)
+      currentSessionId = createWorkoutSession(sessionDate, exMuscle || 'Mixed', sessionNotes);
       setSessionId(currentSessionId);
       // Any day with a logged set is a training day, a past one included (streaks, History)
       updateDailyLog(sessionDate, { workout_completed: 1 });
@@ -1055,6 +1069,22 @@ export default function WorkoutsScreen() {
     if (isNewPR) {
       setPrData({ exercise: exName, oldPR, new1RM, weight: w, reps: r });
     }
+  };
+
+  // A mistaken set (800 kg instead of 80) can be taken back out; PRs, muscles and streak follow
+  const removeSet = (set: LoggedSet) => {
+    showAlert('Delete this set?', `${set.name}: ${set.reps} reps${set.weight ? ` @ ${set.weight} kg` : ''}`, [
+      { text: 'Cancel', style: 'cancel', onPress: () => {} },
+      { text: 'Delete', style: 'destructive', onPress: () => {
+        deleteExerciseLog(set.id);
+        if (sessionId !== null && getSessionExercises(sessionId).length === 0) setSessionId(null);
+        setExercises(loggedOn(sessionDateRef.current));
+        setRecentLogs(getExerciseLogsSince(daysAgoStr(27)));
+        setMuscles(getMuscleTracker());
+        setSessions(getWorkoutSessions(-1));
+        setStreakKey(k => k + 1);
+      } },
+    ]);
   };
 
   const finishSession = () => {
@@ -1320,6 +1350,7 @@ export default function WorkoutsScreen() {
                           loggedSets={exercises}
                           expandAll={viewAll}
                           onLog={(exName, s, r, w) => addExerciseSet(exName, muscle, s, r, w)}
+                          onRemoveSet={removeSet}
                           onDelete={(id) => {
                             // Skips it for today only; the plan keeps it
                             const ex = todaysExercises.find(e => e.id === id);
@@ -1599,7 +1630,7 @@ function PlannerTab({
   const { C } = useTheme();
   const styles = makeStyles(C);
   const ps = makePlannerStyles(C);
-  const today = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const today = weekdayName();
   const planMap = Object.fromEntries(plans.map(p => [p.day_of_week, p]));
   const [edits, setEdits] = useState<Record<string, { name: string; mgs: string[] }>>({});
   const [exerciseDay, setExerciseDay] = useState<string | null>(null);

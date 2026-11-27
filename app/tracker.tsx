@@ -18,6 +18,7 @@ import {
   todayStr,
   getGoals,
   addWater,
+  deleteWaterEntry,
   getFoodLog,
   deleteFoodEntry,
   getSetting,
@@ -75,7 +76,9 @@ export default function TrackerScreen() {
   const [scannerModal, setScannerModal] = useState(false);
 
   const [waterModal, setWaterModal] = useState(false);
-  const [lastWaterAdd, setLastWaterAdd] = useState(0);
+  // The last drink added (its water_log row), so Undo removes exactly that entry on that day
+  const [lastWater, setLastWater] = useState<{ id: number; date: string } | null>(null);
+  const logWater = (ml: number) => setLastWater({ id: addWater(ml), date: todayStr() });
   const [foodModal, setFoodModal] = useState(false);
 
   const boardRef = useRef<DragBoardHandle>(null);
@@ -190,7 +193,7 @@ export default function TrackerScreen() {
           boardRef.current?.scrollToKey(key, 0);
           break;
         case 'habits':
-          showAlert('Daily Habits', 'Tap any habit card on the tracker screen to mark it done or pending.');
+          showAlert('Daily Habits', 'Workout, water and protein tick themselves off when you log a workout or reach your goals. Sleep is the one you mark yourself: tap it.');
           break;
       }
     }, 180);
@@ -207,17 +210,18 @@ export default function TrackerScreen() {
   const handleAddWater = (mlStr: string) => {
     const ml = parseInt(mlStr, 10);
     if (!ml || isNaN(ml)) return;
-    addWater(ml);
-    setLastWaterAdd(ml);
+    logWater(ml);
     load();
   };
 
   const handleUndoWater = () => {
-    if (lastWaterAdd > 0) {
-      addWater(-lastWaterAdd);
-      setLastWaterAdd(0);
+    // A drink from before midnight belongs to yesterday: it's not today's to undo
+    if (lastWater && lastWater.date === todayStr()) {
+      deleteWaterEntry(lastWater.id);
+      setLastWater(null);
       load();
     } else {
+      setLastWater(null);
       showAlert('Undo', 'No recent water entry to undo.');
     }
   };
@@ -238,7 +242,7 @@ export default function TrackerScreen() {
     <TrackerTile title="Water" color={C.water} icon={<Ionicons name="water" size={17} color={C.water} />}
       summary={`${fmtL(log.water_intake)} / ${goals.water_goal || 0} L${waterPct >= 1 ? ' · goal reached' : ''}`}
       progress={waterPct} open={!!open.water} onToggle={() => toggleOpen('water')} index={indexOf('water')} lifted={isActive}
-      action={{ label: '250 ml', icon: 'add', onPress: () => { addWater(250); setLastWaterAdd(250); load(); } }}>
+      action={{ label: '250 ml', icon: 'add', onPress: () => { logWater(250); load(); } }}>
         <View style={styles.section}>
           <View style={styles.macroTopRow}>
             <Ring value={waterPct} color={C.water} size={72} />
@@ -257,8 +261,7 @@ export default function TrackerScreen() {
                 key={ml}
                 style={[styles.quickBtn, { borderColor: C.water }]}
                 onPress={() => {
-                  addWater(ml);
-                  setLastWaterAdd(ml);
+                  logWater(ml);
                   load();
                 }}
               >

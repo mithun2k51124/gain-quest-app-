@@ -34,6 +34,7 @@ import {
   Goals,
   Streak,
   WorkoutPlan,
+  weekdayName,
 } from '../db/database';
 import { Card, ProgressBar, MuscleTag, SectionHeader } from '../components/ui';
 import { SettingsButton } from '../components/SettingsButton';
@@ -82,7 +83,7 @@ const WIDGET_INFO: Record<HomeSectionKey, { title: string; icon: string }> = {
  * when the exercise has no split target).
  */
 function todaysWorkoutProgress(): { done: number; total: number } {
-  const day = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const day = weekdayName();
   const skipped = new Set(getSkippedExercises());
   const planned = getWorkoutPlanExercises(day).filter(p => !skipped.has(p.exercise_name));
   const logged = getExercisesForDate(todayStr());
@@ -216,14 +217,29 @@ export default function DashboardScreen() {
     setGoalModal(true);
   };
 
-  // Goals save as they're changed (a half-typed or empty box keeps the last good value)
-  const setGoalInput = (key: 'water_goal' | 'protein_goal' | 'calorie_goal', text: string) => {
-    ({ water_goal: setWaterGoalInput, protein_goal: setProteinGoalInput, calorie_goal: setCalorieGoalInput })[key](text);
+  // Typing only changes the box; the goal saves when the box is left or the sheet closes, so a
+  // half-typed '1' (on the way to '150') is never saved. The box then shows what was saved.
+  type GoalKey = 'water_goal' | 'protein_goal' | 'calorie_goal';
+  const goalSetters = { water_goal: setWaterGoalInput, protein_goal: setProteinGoalInput, calorie_goal: setCalorieGoalInput };
+  const setGoalText = (key: GoalKey, text: string) => goalSetters[key](text);
+  const commitGoal = (key: GoalKey, text: string) => {
     const n = key === 'calorie_goal' ? parseInt(text, 10) : parseFloat(text);
     const min = { water_goal: 0.5, protein_goal: 20, calorie_goal: 500 }[key];
-    if (!isNaN(n)) updateGoals({ [key]: Math.max(min, n) });
+    if (isNaN(n)) {
+      // Empty or not a number: keep the saved goal
+      if (goals) goalSetters[key](String(goals[key]));
+      return;
+    }
+    const value = Math.max(min, n);
+    updateGoals({ [key]: value });
+    goalSetters[key](String(value));
   };
+  // The − / + buttons save straight away
+  const setGoalInput = (key: GoalKey, text: string) => commitGoal(key, text);
   const closeGoalsModal = () => {
+    commitGoal('water_goal', waterGoalInput);
+    commitGoal('protein_goal', proteinGoalInput);
+    commitGoal('calorie_goal', calorieGoalInput);
     setGoalModal(false);
     load();
   };
@@ -375,7 +391,7 @@ export default function DashboardScreen() {
                 <TouchableOpacity
                   onPress={(e) => {
                     e.stopPropagation();
-                    const dayName = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+                    const dayName = weekdayName();
                     router.push({ pathname: '/workouts', params: { openTab: 'Planner', scrollToDay: dayName } } as any);
                   }}
                   style={styles.editPlanBtn}
@@ -837,7 +853,8 @@ export default function DashboardScreen() {
                 <SheetInput
                   style={[styles.targetInput, { color: C.water, borderColor: C.water + '50' }]}
                   value={waterGoalInput}
-                  onChangeText={v => setGoalInput('water_goal', v)}
+                  onChangeText={v => setGoalText('water_goal', v)}
+                  onEndEditing={e => commitGoal('water_goal', e.nativeEvent.text)}
                   keyboardType="decimal-pad"
                   placeholder="3.0"
                   placeholderTextColor={C.muted}
@@ -873,7 +890,8 @@ export default function DashboardScreen() {
                 <SheetInput
                   style={[styles.targetInput, { color: C.protein, borderColor: C.protein + '50' }]}
                   value={proteinGoalInput}
-                  onChangeText={v => setGoalInput('protein_goal', v)}
+                  onChangeText={v => setGoalText('protein_goal', v)}
+                  onEndEditing={e => commitGoal('protein_goal', e.nativeEvent.text)}
                   keyboardType="numeric"
                   placeholder="120"
                   placeholderTextColor={C.muted}
@@ -909,7 +927,8 @@ export default function DashboardScreen() {
                 <SheetInput
                   style={[styles.targetInput, { color: C.calories, borderColor: C.calories + '50' }]}
                   value={calorieGoalInput}
-                  onChangeText={v => setGoalInput('calorie_goal', v)}
+                  onChangeText={v => setGoalText('calorie_goal', v)}
+                  onEndEditing={e => commitGoal('calorie_goal', e.nativeEvent.text)}
                   keyboardType="numeric"
                   placeholder="2800"
                   placeholderTextColor={C.muted}

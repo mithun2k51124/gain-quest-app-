@@ -416,7 +416,8 @@ export default function PRScreen() {
   // Manual entry: typed values apply immediately; switching back re-centres the wheels on them
   const toggleTyping = () => {
     if (!typing) { setWeightText(fmtKg(weightKg)); setRepsText(String(reps)); }
-    else { setWeightKg(w => Math.round(w)); setWheelKey(k => k + 1); } // the wheel is whole kg
+    // The wheel is whole kg: it sits on the nearest one, but a typed 62.5 stays 62.5 until the wheel is moved
+    else setWheelKey(k => k + 1);
     setTyping(t => !t);
   };
   const onWeightText = (t: string) => {

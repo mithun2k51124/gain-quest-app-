@@ -1,6 +1,8 @@
 // utils/reminders.ts — schedules local reminder notifications from the reminders table.
-// Notifications are scheduled one-off for the next 7 days (not repeating) so each one can
-// carry live progress and skip itself when that goal is already done today.
+// Notifications are scheduled one-off (not repeating) so each one can carry live progress and
+// skip itself when that goal is already done today. They're rebuilt every time the app opens or
+// closes, and scheduled up to 4 weeks ahead so they keep coming if the app isn't opened for a while
+// (capped by the OS limit on pending notifications: 64 on iOS).
 import type * as NotificationsModule from 'expo-notifications';
 import { AppState, Platform } from 'react-native';
 import {
@@ -21,7 +23,8 @@ export const notificationsAvailable = Notifications != null;
 
 const CHANNEL_ID = 'reminders';
 const ACCENT = '#3B82F6';
-const DAYS_AHEAD = 7;
+const DAYS_AHEAD = 28;
+const MAX_SCHEDULED = Platform.OS === 'ios' ? 60 : 400;
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export const REMINDER_KINDS: Record<ReminderKind, { label: string; icon: string; colorKey: string }> = {
@@ -86,6 +89,8 @@ function contentFor(
       return { title: supplementReminderLabel(s.name), body: s.dose ? `${s.dose} · tap to tick it off.` : 'Tap to tick it off.' };
     }
     case 'workout': {
+      // No weekly plan built yet: the reminder still fires, on the days the user picked
+      if (!plans.some(p => p.muscle_groups !== 'Rest')) return { title: r.label, body: 'Time to train. Log it in GainQuest.' };
       const plan = planFor(plans, weekday);
       if (!plan || plan.muscle_groups === 'Rest') return null;
       return { title: r.label, body: `${plan.plan_name} today. Let's go.` };
@@ -110,8 +115,9 @@ async function doReschedule(): Promise<void> {
   const supplements = new Map(getSupplements().map(s => [s.id, s]));
   const takenToday = getSupplementsTaken();
   const now = Date.now();
+  let scheduled = 0;
 
-  for (let d = 0; d < DAYS_AHEAD; d++) {
+  for (let d = 0; d < DAYS_AHEAD && scheduled < MAX_SCHEDULED; d++) {
     const day = new Date();
     day.setDate(day.getDate() + d);
     const weekday = day.getDay();
@@ -121,6 +127,8 @@ async function doReschedule(): Promise<void> {
       if (fire.getTime() <= now + 30_000) continue;
       const content = contentFor(r, weekday, d === 0 ? todayLog : null, goals, plans, supplements, takenToday);
       if (!content) continue;
+      if (scheduled >= MAX_SCHEDULED) break;
+      scheduled++;
       await Notifications.scheduleNotificationAsync({
         content: { ...content, color: ACCENT, data: { kind: r.kind } },
         trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: fire, channelId: CHANNEL_ID },

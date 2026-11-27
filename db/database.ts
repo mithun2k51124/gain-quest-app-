@@ -20,10 +20,35 @@ let _db: DbLike | null = null;
 
 function getDb(): DbLike {
   if (!_db) {
-    // 🚀 FIX: Removed the dynamic require and used the top-level import
-  _db = SQLite.openDatabaseSync('gainquest_v2.db') as unknown as DbLike;
+    const db = SQLite.openDatabaseSync('gainquest_v2.db') as unknown as DbLike;
+    // SQLite can't nest transactions: a transaction started inside another one joins it instead,
+    // so helpers like addFood() can be atomic and still be called from a bigger transaction.
+    const begin = db.withTransactionSync.bind(db);
+    let depth = 0;
+    db.withTransactionSync = (task: () => void) => {
+      if (depth > 0) { task(); return; }
+      depth++;
+      try { begin(task); } finally { depth--; }
+    };
+    _db = db;
   }
   return _db;
+}
+
+/** Weekday names indexed by Date.getDay(), matching the stored plan keys ('Monday'…). */
+export const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** The weekday name for a date, without relying on the JS engine's Intl support. */
+export function weekdayName(d: Date = new Date()): string {
+  return DAY_NAMES[d.getDay()];
+}
+
+/** Weeks start on Monday on every screen. Returns the Monday of the week containing d. */
+export function startOfWeek(d: Date = new Date()): Date {
+  const s = new Date(d);
+  s.setHours(0, 0, 0, 0);
+  s.setDate(s.getDate() - ((s.getDay() + 6) % 7));
+  return s;
 }
 
 export function initializeDatabase(): void {
@@ -203,7 +228,6 @@ export function initializeDatabase(): void {
     ('name', ''),
     ('age', ''),
     ('body_weight', ''),
-    ('weight_unit', 'kg'),
     ('onboarding_complete', 'false');
   `);
 }
@@ -503,14 +527,30 @@ export function updateDailyLog(logDate: string, fields: Partial<DailyLog>): void
   db.runSync(`UPDATE daily_logs SET ${sets} WHERE log_date=?`, [...Object.values(fields), logDate]);
 }
 
-export function addWater(amountMl: number, logDate?: string): void {
+/** Logs a drink and returns its water_log id (so it can be undone with deleteWaterEntry). */
+export function addWater(amountMl: number, logDate?: string): number {
   const db = getDb();
   const d = logDate || todayStr();
-  db.runSync('INSERT INTO water_log (log_date, amount_ml) VALUES (?, ?)', [d, amountMl]);
-  db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
-  db.runSync('UPDATE daily_logs SET water_intake=water_intake+? WHERE log_date=?', [amountMl / 1000, d]);
+  let id = 0;
+  db.withTransactionSync(() => {
+    id = db.runSync('INSERT INTO water_log (log_date, amount_ml) VALUES (?, ?)', [d, amountMl]).lastInsertRowId;
+    db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
+    db.runSync('UPDATE daily_logs SET water_intake=water_intake+? WHERE log_date=?', [amountMl / 1000, d]);
+    refreshGoalFlags(d);
+  });
+  return id;
+}
 
-  refreshGoalFlags(d);
+/** Removes one water_log row and takes it back off that day's total (never below zero). */
+export function deleteWaterEntry(id: number): void {
+  const db = getDb();
+  const row = db.getFirstSync<{ log_date: string; amount_ml: number }>('SELECT log_date, amount_ml FROM water_log WHERE id=?', [id]);
+  if (!row) return;
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM water_log WHERE id=?', [id]);
+    db.runSync('UPDATE daily_logs SET water_intake=MAX(0, water_intake-?) WHERE log_date=?', [row.amount_ml / 1000, row.log_date]);
+    refreshGoalFlags(row.log_date);
+  });
 }
 
 export function resetWater(logDate?: string): void {
@@ -538,21 +578,24 @@ export function addFood(
   const db = getDb();
   const d = logDate || todayStr();
 
-  const { lastInsertRowId } = db.runSync('INSERT INTO food_log (log_date, food_name, protein, calories, carbs, fat) VALUES (?, ?, ?, ?, ?, ?)', [
-    d,
-    foodName,
-    protein,
-    calories,
-    macros.carbs ?? 0,
-    macros.fat ?? 0,
-  ]);
-  db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
-  db.runSync(
-    'UPDATE daily_logs SET protein_intake=protein_intake+?, calorie_intake=calorie_intake+? WHERE log_date=?',
-    [protein, calories, d]
-  );
-  refreshGoalFlags(d);
-  return lastInsertRowId;
+  let id = 0;
+  db.withTransactionSync(() => {
+    id = db.runSync('INSERT INTO food_log (log_date, food_name, protein, calories, carbs, fat) VALUES (?, ?, ?, ?, ?, ?)', [
+      d,
+      foodName,
+      protein,
+      calories,
+      macros.carbs ?? 0,
+      macros.fat ?? 0,
+    ]).lastInsertRowId;
+    db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
+    db.runSync(
+      'UPDATE daily_logs SET protein_intake=protein_intake+?, calorie_intake=calorie_intake+? WHERE log_date=?',
+      [protein, calories, d]
+    );
+    refreshGoalFlags(d);
+  });
+  return id;
 }
 
 /** Foods logged lately (newest first, each name once), for one-tap logging again. */
@@ -584,32 +627,42 @@ export function deleteFoodEntry(id: number): void {
 
   if (!row) return;
 
-  db.runSync('DELETE FROM food_log WHERE id=?', [id]);
-  db.runSync(
-    'UPDATE daily_logs SET protein_intake=protein_intake-?, calorie_intake=calorie_intake-? WHERE log_date=?',
-    [row.protein, row.calories, row.log_date]
-  );
-  refreshGoalFlags(row.log_date);
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM food_log WHERE id=?', [id]);
+    db.runSync(
+      'UPDATE daily_logs SET protein_intake=protein_intake-?, calorie_intake=calorie_intake-? WHERE log_date=?',
+      [row.protein, row.calories, row.log_date]
+    );
+    refreshGoalFlags(row.log_date);
+  });
 }
 
-export function updateFoodEntry(id: number, foodName: string, protein: number, calories: number): void {
+/** Changes a logged food; carbs and fat keep their stored values unless given. */
+export function updateFoodEntry(
+  id: number, foodName: string, protein: number, calories: number,
+  macros: { carbs?: number; fat?: number } = {},
+): void {
   const db = getDb();
   const row = db.getFirstSync<FoodEntry>('SELECT * FROM food_log WHERE id=?', [id]);
   if (!row) return;
 
-  db.runSync('UPDATE food_log SET food_name=?, protein=?, calories=? WHERE id=?', [
-    foodName,
-    protein,
-    calories,
-    id,
-  ]);
-  const diffProt = protein - row.protein;
-  const diffCals = calories - row.calories;
-  db.runSync(
-    'UPDATE daily_logs SET protein_intake=protein_intake+?, calorie_intake=calorie_intake+? WHERE log_date=?',
-    [diffProt, diffCals, row.log_date]
-  );
-  refreshGoalFlags(row.log_date);
+  db.withTransactionSync(() => {
+    db.runSync('UPDATE food_log SET food_name=?, protein=?, calories=?, carbs=?, fat=? WHERE id=?', [
+      foodName,
+      protein,
+      calories,
+      macros.carbs ?? row.carbs,
+      macros.fat ?? row.fat,
+      id,
+    ]);
+    const diffProt = protein - row.protein;
+    const diffCals = calories - row.calories;
+    db.runSync(
+      'UPDATE daily_logs SET protein_intake=protein_intake+?, calorie_intake=calorie_intake+? WHERE log_date=?',
+      [diffProt, diffCals, row.log_date]
+    );
+    refreshGoalFlags(row.log_date);
+  });
 }
 
 // ── Supplements ────────────────────────────────────────────────────────────
@@ -704,7 +757,7 @@ export function getWorkoutPlans(): WorkoutPlan[] {
 }
 
 export function getTodaysPlan(): WorkoutPlan | null {
-  const day = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const day = weekdayName();
   return getDb().getFirstSync<WorkoutPlan>('SELECT * FROM workout_plans WHERE day_of_week=?', [day]) || null;
 }
 
@@ -869,13 +922,91 @@ function insertExercise(
     [sessionId, sessionDate, exerciseName, muscleGroup, sets, reps, weight, unit]
   );
   db.runSync('INSERT OR IGNORE INTO muscle_tracker (muscle_group) VALUES (?)', [muscleGroup]);
-  // A back-dated session never moves "last trained" back in time
-  db.runSync(`UPDATE muscle_tracker SET last_trained=MAX(COALESCE(last_trained, ''), ?), total_sessions=total_sessions+1
-              WHERE muscle_group=?`, [
+  // A back-dated session never moves "last trained" back in time.
+  // (total_sessions is counted from exercise_logs on read — see getMuscleTracker.)
+  db.runSync(`UPDATE muscle_tracker SET last_trained=MAX(COALESCE(last_trained, ''), ?) WHERE muscle_group=?`, [
     sessionDate,
     muscleGroup,
   ]);
+  syncSessionMuscles(db, sessionId);
   checkAndUpdatePR(db, exerciseName, sessionDate, sets, reps, weight, unit);
+}
+
+/** A session's muscle groups are the ones actually logged in it, not the day's plan. */
+function syncSessionMuscles(db: DbLike, sessionId: number): void {
+  const rows = db.getAllSync<{ muscle_group: string }>(
+    'SELECT muscle_group FROM exercise_logs WHERE session_id=? GROUP BY muscle_group ORDER BY MIN(id)', [sessionId]
+  );
+  if (rows.length) {
+    db.runSync('UPDATE workout_sessions SET muscle_groups=? WHERE id=?', [rows.map(r => r.muscle_group).join(','), sessionId]);
+  }
+}
+
+/**
+ * After a logged set is removed or changed: drop the PR entry it created (if no other set has the
+ * same values), then let the best remaining set reclaim the record.
+ */
+function repairPRAfterLogChange(db: DbLike, old: ExerciseLog): void {
+  const twin = db.getFirstSync<{ id: number }>(
+    'SELECT id FROM exercise_logs WHERE exercise_name=? AND session_date=? AND weight=? AND reps=? LIMIT 1',
+    [old.exercise_name, old.session_date, old.weight, old.reps]
+  );
+  if (!twin) {
+    const entry = db.getFirstSync<{ id: number }>(
+      'SELECT id FROM pr_entries WHERE exercise_name=? AND entry_date=? AND weight=? AND reps=? ORDER BY id DESC LIMIT 1',
+      [old.exercise_name, old.session_date, old.weight, old.reps]
+    );
+    if (entry) db.runSync('DELETE FROM pr_entries WHERE id=?', [entry.id]);
+  }
+  syncPersonalRecord(db, old.exercise_name);
+
+  let best: ExerciseLog | null = null;
+  let bestScore = -Infinity;
+  for (const l of db.getAllSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE exercise_name=?', [old.exercise_name])) {
+    const score = prScore(l.exercise_name, l.weight, l.reps);
+    if (score > bestScore) { best = l; bestScore = score; }
+  }
+  if (best) checkAndUpdatePR(db, best.exercise_name, best.session_date, best.sets, best.reps, best.weight, best.unit);
+}
+
+/** Recompute everything a date's logged sets feed: last-trained, session muscles, the workout flag. */
+function repairAfterLogChange(db: DbLike, old: ExerciseLog): void {
+  db.runSync(
+    'UPDATE muscle_tracker SET last_trained=(SELECT MAX(session_date) FROM exercise_logs WHERE muscle_group=?) WHERE muscle_group=?',
+    [old.muscle_group, old.muscle_group]
+  );
+  const left = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_id=?', [old.session_id])?.c ?? 0;
+  if (left === 0) db.runSync('DELETE FROM workout_sessions WHERE id=?', [old.session_id]);
+  else syncSessionMuscles(db, old.session_id);
+
+  const onDate = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_date=?', [old.session_date])?.c ?? 0;
+  if (onDate === 0) db.runSync('UPDATE daily_logs SET workout_completed=0 WHERE log_date=?', [old.session_date]);
+  repairPRAfterLogChange(db, old);
+}
+
+/** Deletes one logged set and fixes the PR, muscle tracker, session and streak that came from it. */
+export function deleteExerciseLog(id: number): void {
+  const db = getDb();
+  const old = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
+  if (!old) return;
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM exercise_logs WHERE id=?', [id]);
+    repairAfterLogChange(db, old);
+  });
+  updateStreak();
+}
+
+/** Corrects a logged set's sets, reps or weight, then re-scores the exercise's PR. */
+export function updateExerciseLog(id: number, fields: { sets?: number; reps?: number; weight?: number }): void {
+  const db = getDb();
+  const old = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
+  if (!old) return;
+  db.withTransactionSync(() => {
+    db.runSync('UPDATE exercise_logs SET sets=?, reps=?, weight=? WHERE id=?', [
+      fields.sets ?? old.sets, fields.reps ?? old.reps, fields.weight ?? old.weight, id,
+    ]);
+    repairPRAfterLogChange(db, old);
+  });
 }
 
 export function getSessionExercises(sessionId: number): ExerciseLog[] {
@@ -889,11 +1020,12 @@ export function getExercisesForDate(date: string): ExerciseLog[] {
   );
 }
 
+/** The latest `limit` logs of an exercise, oldest first. */
 export function getExerciseHistory(exerciseName: string, limit = 20): ExerciseLog[] {
   return getDb().getAllSync<ExerciseLog>(
-    'SELECT * FROM exercise_logs WHERE exercise_name=? ORDER BY session_date ASC LIMIT ?',
+    'SELECT * FROM exercise_logs WHERE exercise_name=? ORDER BY session_date DESC, id DESC LIMIT ?',
     [exerciseName, limit]
-  );
+  ).reverse();
 }
 
 // Unified progression history — merges exercise_logs, pr_history, and the
@@ -1243,8 +1375,12 @@ export interface MuscleEntry {
   total_sessions: number;
 }
 
+/** Each muscle's last-trained date and how many distinct sessions trained it. */
 export function getMuscleTracker(): MuscleEntry[] {
-  return getDb().getAllSync<MuscleEntry>('SELECT * FROM muscle_tracker ORDER BY muscle_group');
+  return getDb().getAllSync<MuscleEntry>(`
+    SELECT m.id, m.muscle_group, m.last_trained,
+      (SELECT COUNT(DISTINCT e.session_id) FROM exercise_logs e WHERE e.muscle_group = m.muscle_group) AS total_sessions
+    FROM muscle_tracker m ORDER BY m.muscle_group`);
 }
 
 export interface Streak {
@@ -1254,7 +1390,8 @@ export interface Streak {
   longest_streak: number;
 }
 
-const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+/** With no weekly plan, this many days in a row without a workout still keep the streak. */
+const UNPLANNED_REST_DAYS = 2;
 
 /**
  * Every date a workout was logged, the exercises planned per weekday (not 'Rest' days) and the
@@ -1289,6 +1426,7 @@ export type StreakDayStatus = 'done' | 'rest' | 'missed' | 'pending' | 'future' 
  * How a day counts for the streak: trained ('done'), a rest day, a day with nothing planned or
  * one whose every exercise was skipped with the trash ('rest' — keeps the streak), a planned day
  * with nothing logged ('missed' — breaks it), today still to train ('pending').
+ * With no weekly plan at all, only the first UNPLANNED_REST_DAYS days after a workout are rest.
  * Days before the first ever workout are 'none'.
  */
 function streakDayStatus(d: Date, inputs: ReturnType<typeof streakInputs>): StreakDayStatus {
@@ -1297,6 +1435,14 @@ function streakDayStatus(d: Date, inputs: ReturnType<typeof streakInputs>): Stre
   if (ds > today) return 'future';
   if (inputs.done.has(ds)) return 'done';
   if (!inputs.earliest || ds < inputs.earliest) return 'none';
+  if (inputs.planned.size === 0) {
+    for (let k = 1; k <= UNPLANNED_REST_DAYS; k++) {
+      const prev = new Date(d);
+      prev.setDate(d.getDate() - k);
+      if (inputs.done.has(toDateStr(prev))) return 'rest';
+    }
+    return ds === today ? 'pending' : 'missed';
+  }
   const planned = inputs.planned.get(DAY_NAMES[d.getDay()]) ?? [];
   const skipped = new Set(inputs.skips[ds] ?? []);
   if (planned.every(name => skipped.has(name))) return 'rest';
@@ -1371,10 +1517,8 @@ export interface WeeklyStats {
 export function getWeeklyStats(): WeeklyStats {
   const db = getDb();
   const now = new Date();
-  // Weeks start on Monday; on Sunday getDay() is 0, so go back 6 days, not forward 1
-  const daysSinceMonday = (now.getDay() + 6) % 7;
-  const weekStart = new Date(now);
-  weekStart.setDate(now.getDate() - daysSinceMonday);
+  const weekStart = startOfWeek(now);
+  const daysSinceMonday = Math.round((new Date(toDateStr(now) + 'T00:00:00').getTime() - weekStart.getTime()) / 86400000);
 
   const ws = toDateStr(weekStart);
 
@@ -1394,9 +1538,21 @@ export function getWeeklyStats(): WeeklyStats {
   };
 }
 
+/**
+ * Calendar days from the first ever daily log to today (inclusive), capped at n: the fair
+ * denominator for "N-day consistency" (a skipped day has no row but still counts).
+ */
+export function getDaysSinceFirstUse(n = 30): number {
+  const first = getDb().getFirstSync<{ d: string | null }>('SELECT MIN(log_date) as d FROM daily_logs')?.d;
+  if (!first) return 0;
+  const days = Math.round((new Date(todayStr() + 'T00:00:00').getTime() - new Date(first + 'T00:00:00').getTime()) / 86400000) + 1;
+  return Math.max(1, Math.min(n, days));
+}
+
+/** Daily logs for the last n calendar days, today included (days never opened have no row). */
 export function getLastNDaysLogs(n = 30): DailyLog[] {
   const start = new Date();
-  start.setDate(start.getDate() - n);
+  start.setDate(start.getDate() - (n - 1));
   const s = toDateStr(start);
 
   return getDb().getAllSync<DailyLog>('SELECT * FROM daily_logs WHERE log_date>=? ORDER BY log_date ASC', [s]);

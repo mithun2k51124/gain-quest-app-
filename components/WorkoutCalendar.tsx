@@ -10,7 +10,8 @@ import { todayStr } from '../db/database';
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const SHORT_MONTHS = MONTHS.map(m => m.slice(0, 3));
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const DAY_LETTERS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+// Weeks start on Monday, as on every other screen
+const DAY_LETTERS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
 /** 'Mon, 13 Oct 2026' */
 export function longDate(s: string): string {
@@ -39,7 +40,7 @@ export function WorkoutCalendar({ selected, workoutDates, onSelect, color }: {
   const today = todayStr();
 
   const { y, m } = month;
-  const cells: (string | null)[] = Array(new Date(y, m, 1).getDay()).fill(null);
+  const cells: (string | null)[] = Array((new Date(y, m, 1).getDay() + 6) % 7).fill(null);
   const inMonth = new Date(y, m + 1, 0).getDate();
   for (let d = 1; d <= inMonth; d++) cells.push(`${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
   while (cells.length % 7) cells.push(null);
