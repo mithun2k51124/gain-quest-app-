@@ -1,11 +1,12 @@
 // app/tracker.tsx — Daily Tracker with Interactive Drag-and-Drop Widgets
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState, useEffect } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -18,7 +19,7 @@ import {
   todayStr,
   getGoals,
   addWater,
-  deleteWaterEntry,
+  removeLastWater,
   getFoodLog,
   deleteFoodEntry,
   getSetting,
@@ -76,9 +77,8 @@ export default function TrackerScreen() {
   const [scannerModal, setScannerModal] = useState(false);
 
   const [waterModal, setWaterModal] = useState(false);
-  // The last drink added (its water_log row), so Undo removes exactly that entry on that day
-  const [lastWater, setLastWater] = useState<{ id: number; date: string } | null>(null);
-  const logWater = (ml: number) => setLastWater({ id: addWater(ml), date: todayStr() });
+  // Undo takes back today's latest water_log row (removeLastWater): never another day's, never below zero
+  const logWater = (ml: number) => { addWater(ml); };
   const [foodModal, setFoodModal] = useState(false);
 
   const boardRef = useRef<DragBoardHandle>(null);
@@ -135,6 +135,8 @@ export default function TrackerScreen() {
     setSummary({ weight: getLatestWeight(), weightGoal: g.weight_goal || 0, suppTaken: supp.taken, suppTotal: supp.total });
     setRefreshKey(k => k + 1);
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   useFocusEffect(
     useCallback(() => {
@@ -214,16 +216,12 @@ export default function TrackerScreen() {
     load();
   };
 
+  // Takes back the day's last glass, any time (saved in the database, not just this screen)
   const handleUndoWater = () => {
-    // A drink from before midnight belongs to yesterday: it's not today's to undo
-    if (lastWater && lastWater.date === todayStr()) {
-      deleteWaterEntry(lastWater.id);
-      setLastWater(null);
-      load();
-    } else {
-      setLastWater(null);
-      showAlert('Undo', 'No recent water entry to undo.');
-    }
+    const ml = removeLastWater();
+    load();
+    if (ml > 0) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    else showAlert('Nothing to undo', 'No water logged today yet.');
   };
 
   const waterOptions = WATER_OPTIONS.map(w => ({

@@ -1,9 +1,10 @@
 // app/prs.tsx — Personal Records: summary dashboard, pinned lifts, editable PR entries
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState, useEffect } from 'react';
 import {
   View, Text, ScrollView, StyleSheet, TouchableOpacity,
   TextInput, Modal, FlatList, KeyboardAvoidingView, Platform, useWindowDimensions,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 import { useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Path, Line, Defs, LinearGradient, Stop, G } from 'react-native-svg';
@@ -72,7 +73,9 @@ function fmtDate(s: string): string {
   return `${MONTHS[d.getMonth()]} ${d.getDate()}${yr}`;
 }
 // Wheel values: weight in whole kg 0–500, reps 1–200
-const KG_ITEMS = Array.from({ length: 501 }, (_, i) => String(i));
+// Half-kilo steps (7.5, 12.5, 22.5 kg dumbbells and plates), 0 to 500 kg
+const KG_ITEMS = Array.from({ length: 1001 }, (_, i) => String(i / 2));
+const toHalf = (n: number) => Math.round(n * 2) / 2;
 const REP_ITEMS = Array.from({ length: 200 }, (_, i) => String(i + 1));
 const clampReps = (n: number) => Math.min(200, Math.max(1, Math.round(n)));
 
@@ -251,6 +254,8 @@ export default function PRScreen() {
     setCustom(getCustomExercises());
     setLogged(getAllExerciseNames());
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
@@ -416,8 +421,7 @@ export default function PRScreen() {
   // Manual entry: typed values apply immediately; switching back re-centres the wheels on them
   const toggleTyping = () => {
     if (!typing) { setWeightText(fmtKg(weightKg)); setRepsText(String(reps)); }
-    // The wheel is whole kg: it sits on the nearest one, but a typed 62.5 stays 62.5 until the wheel is moved
-    else setWheelKey(k => k + 1);
+    else { setWeightKg(w => toHalf(w)); setWheelKey(k => k + 1); } // the wheel goes in half kilos
     setTyping(t => !t);
   };
   const onWeightText = (t: string) => {
@@ -436,7 +440,7 @@ export default function PRScreen() {
     const pr = prMap[name];
     const reps0 = (kindOverride ?? (repsOnly(name) ? 'reps' : 'weight')) === 'reps' ? 10 : 5;
     setLogEx(name);
-    setWeightKg(pr && pr.weight > 0 ? Math.min(500, Math.round(pr.weight)) : 20);
+    setWeightKg(pr && pr.weight > 0 ? Math.min(500, toHalf(pr.weight)) : 20);
     setReps(clampReps(pr ? pr.reps : reps0));
     setWheelKey(k => k + 1);
     setStep('form');
@@ -453,8 +457,8 @@ export default function PRScreen() {
   const openEdit = (e: PREntry) => {
     setEditId(e.id); setLogEx(e.exercise_name); setDate(e.entry_date);
     setWeightKg(e.weight); setReps(clampReps(e.reps));
-    // An older decimal weight (e.g. 102.5) can't sit on the whole-kg wheel, so open it in Type mode
-    const decimal = !Number.isInteger(e.weight);
+    // A weight between half kilos (e.g. 101.25) can't sit on the wheel, so open it in Type mode
+    const decimal = !Number.isInteger(e.weight * 2);
     setTyping(decimal);
     if (decimal) { setWeightText(fmtKg(e.weight)); setRepsText(String(clampReps(e.reps))); }
     setWheelKey(k => k + 1);
@@ -1033,8 +1037,8 @@ export default function PRScreen() {
                       <>
                         {!isReps && (
                           <>
-                            <WheelPicker key={`kg-${wheelKey}`} items={KG_ITEMS} width={66}
-                              index={Math.round(weightKg)} onChange={setWeightKg} />
+                            <WheelPicker key={`kg-${wheelKey}`} items={KG_ITEMS} width={72}
+                              index={Math.round(weightKg * 2)} onChange={i => setWeightKg(i / 2)} />
                             <Text style={styles.wheelUnit}>kg</Text>
                             <Text style={styles.wheelTimes}>×</Text>
                           </>

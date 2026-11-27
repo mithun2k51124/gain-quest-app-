@@ -816,10 +816,14 @@ async function processWithFreeEngine(raw: string): Promise<AIUnifiedResult> {
     if (nutritionRes && nutritionRes.items.length > 0) return nutritionRes;
   }
 
+  // Food words ("ate 3 eggs") go to nutrition unless a real exercise was named (whole words: not "creatine")
+  const foodWords = /\b(?:ate|eat|eaten|eating|had|drank|drink|breakfast|lunch|dinner|snack|meal|egg|eggs|chicken|rice|roti|chapati|dal|paneer|milk|oats|oatmeal|banana|apple|bread|shake|whey|curd|yogurt|pizza|burger|pasta|calories|kcal|protein)\b/.test(lower);
+
   // 2. Try Workout Parsing (only if NOT a question)
   if (!isQuestion) {
     const workout = parseWorkoutText(raw);
-    if (workout.exercises.length > 0 && workout.exercises.some(e => e.muscleGroup !== 'Other' || e.sets > 1 || e.reps > 0 || e.weight > 0)) {
+    const recognised = workout.confidence !== 'low';
+    if (workout.exercises.length > 0 && (recognised || (!foodWords && workout.exercises.some(e => e.reps > 0 || e.weight > 0)))) {
       return {
         intent: 'workout',
         exercises: workout.exercises,

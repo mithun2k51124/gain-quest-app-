@@ -1,7 +1,10 @@
 // utils/workoutParser.ts
 // Natural language → structured workout log parser
 import { EXERCISE_LIBRARY } from '../constants/theme';
-import { catalogName } from '../constants/exerciseCatalog';
+import { catalogName, EXERCISE_CATALOG } from '../constants/exerciseCatalog';
+import { LEGACY_EXERCISE_NAMES } from '../constants/legacyExerciseNames';
+import { EXERCISE_ALIASES, normalizeExerciseName } from './exerciseNames';
+import { createSpokenParser } from './spokenWorkout';
 
 export interface ParsedExercise {
   exercise: string;
@@ -119,19 +122,6 @@ const ALIASES: Record<string, string> = {
   'overhead extension':'Overhead Tricep Extension',
 };
 
-// Longest first, matched as whole words: 'incline bench' beats 'bench', and 'row' never matches 'brown'
-const ALIAS_PATTERNS = Object.keys(ALIASES)
-  .sort((a, b) => b.length - a.length)
-  .map(alias => ({ alias, re: new RegExp(`(?:^|[^a-z])${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z])`) }));
-
-export const LB_TO_KG = 0.45359237;
-
-/** The whole app stores and compares kilograms: pounds are converted (to the nearest 0.5 kg). */
-export function toKg(weight: number, unit: string): number {
-  if (!/^lbs?$/i.test(unit)) return weight;
-  return Math.round(weight * LB_TO_KG * 2) / 2;
-}
-
 function resolveExercise(raw: string): { name: string; muscle: string } | null {
   const lower = raw.trim().toLowerCase();
 
@@ -145,8 +135,8 @@ function resolveExercise(raw: string): { name: string; muscle: string } | null {
 
   // Spoken shortcuts ("bench", "rdl", "ohp")
   if (ALIASES[lower]) return resolved(ALIASES[lower]);
-  for (const { alias, re } of ALIAS_PATTERNS) {
-    if (re.test(lower)) return resolved(ALIASES[alias]);
+  for (const [alias, name] of Object.entries(ALIASES)) {
+    if (lower.includes(alias)) return resolved(name);
   }
 
   // The longest catalog name contained in the text ("did barbell hip thrust 100kg")
@@ -166,154 +156,42 @@ function resolveExercise(raw: string): { name: string; muscle: string } | null {
   };
 }
 
-// Comprehensive word-to-number map for speech recognition
-const WORD_NUMS: Record<string, number> = {
-  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8,
-  nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
-  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
-  twentyfive: 25, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100,
-};
+// ── Speech-friendly parsing (utils/spokenWorkout.ts) with the app's exercise library ──
+const SHORTCUTS: Record<string, string> = {};
+for (const [k, v] of Object.entries(ALIASES)) SHORTCUTS[normalizeExerciseName(k)] = v;
 
-function parseNum(s: string): number | null {
-  const t = s.trim().toLowerCase();
-  if (WORD_NUMS[t] !== undefined) return WORD_NUMS[t];
-  const n = parseFloat(t.replace(',', '.'));
-  return isNaN(n) ? null : n;
-}
+const spoken = createSpokenParser({
+  canonical: (n: string) => {
+    const direct = catalogName(n);
+    if (direct) return direct;
+    const viaShortcut = SHORTCUTS[normalizeExerciseName(n)];
+    return viaShortcut ? catalogName(viaShortcut) ?? null : null;
+  },
+  common: [...Object.keys(LEGACY_EXERCISE_NAMES), ...Object.keys(EXERCISE_ALIASES), ...Object.keys(ALIASES)],
+  all: EXERCISE_CATALOG.map(e => e.name),
+});
 
-function normalizeText(text: string): string {
-  let s = text.toLowerCase();
-
-  // Convert spoken number words to digits (e.g., "three" -> "3", "ten" -> "10")
-  for (const [w, n] of Object.entries(WORD_NUMS)) {
-    s = s.replace(new RegExp(`\\b${w}\\b`, 'gi'), String(n));
-  }
-
-  return s
-    .replace(/\bkilograms?\b/g, 'kg')
-    .replace(/\bkilos?\b/g, 'kg')
-    .replace(/\bpounds?\b/g, 'lbs')
-    .replace(/(\d)\s*lb\b/g, '$1 lbs')
-    .replace(/\brepetitions?\b/g, 'reps')
-    .replace(/\brep\b/g, 'reps')
-    .replace(/\bby\b/g, 'x')
-    .replace(/\binto\b/g, 'x')
-    .replace(/\btimes\b/g, 'x')
-    // Spoken sets & reps patterns
-    .replace(/(\d+)\s*sets?\s*(?:of)?\s*(\d+)\s*reps?/gi, '$1 sets $2 reps')
-    .replace(/(\d+)\s*sets?\s+of\s+(\d+)\b(?!\s*kg|\s*lbs)/gi, '$1 sets $2 reps')
-    .replace(/(\d+)\s*sets?\s+(\d+)\b(?!\s*kg|\s*lbs)/gi, '$1 sets $2 reps')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+/** How much a text looks like a workout log (used to pick the best of what speech heard). */
+export const workoutScore = (text: string) => spoken.score(text);
 
 export function parseWorkoutText(input: string): ParseResult {
   const raw = input.trim();
   if (!raw) return { exercises: [], raw, confidence: 'low', error: 'No input provided' };
 
-  const normalized = normalizeText(raw);
-
-  const exercises: ParsedExercise[] = [];
-
-  // Split on conjunctions that separate different exercises
-  const segments = normalized.split(/\s*(?:,\s*(?:and\s*)?|;\s*|then\s+|\s+and\s+then\s+)/);
-
-  for (const seg of segments) {
-    const s = seg.trim();
-    if (!s) continue;
-
-    let sets: number | null = null;
-    let reps: number | null = null;
-    let weight: number | null = null;
-    const unit = 'kg' as const;
-
-    // 1. Extract weight + unit: e.g. "80kg" or "100 kg" or "150 lbs" (pounds become kg)
-    const weightMatch = s.match(/(\d+(?:\.\d+)?)\s*(kg|lbs)/i);
-    const typedWeight = weightMatch ? parseFloat(weightMatch[1]) : null;   // as written, before conversion
-    if (weightMatch) {
-      weight = toKg(parseFloat(weightMatch[1]), weightMatch[2]);
-    }
-
-    // 2. Pattern: "N sets M reps" or "M reps N sets"
-    const setsRepsMatch = s.match(/(\d+)\s*sets?\s*(?:of|and|with|for)?\s*(\d+)\s*reps?/i);
-    if (setsRepsMatch) {
-      sets = parseInt(setsRepsMatch[1]);
-      reps = parseInt(setsRepsMatch[2]);
-    } else {
-      const repsSetsMatch = s.match(/(\d+)\s*reps?\s*(?:for|in|of|and)?\s*(\d+)\s*sets?/i);
-      if (repsSetsMatch) {
-        reps = parseInt(repsSetsMatch[1]);
-        sets = parseInt(repsSetsMatch[2]);
-      }
-    }
-
-    // 3. Pattern: "N x M" (e.g. 3x10, 3 x 10)
-    if (!sets || !reps) {
-      const sxrMatch = s.match(/(\d+)\s*[xX×]\s*(\d+)/);
-      if (sxrMatch) {
-        sets = parseInt(sxrMatch[1]);
-        reps = parseInt(sxrMatch[2]);
-      }
-    }
-
-    // 4. Standalone sets or reps if still missing
-    if (!sets) {
-      const sm = s.match(/(\d+)\s*sets?/i);
-      if (sm) sets = parseInt(sm[1]);
-    }
-    if (!reps) {
-      const rm = s.match(/(\d+)\s*reps?/i);
-      if (rm) reps = parseInt(rm[1]);
-    }
-
-    // 5. Look for remaining numbers if sets or reps is still null
-    if (sets && !reps) {
-      const nums = [...s.matchAll(/\b\d+\b/g)].map(m => parseInt(m[0]));
-      for (const num of nums) {
-        if (num !== sets && (!typedWeight || num !== Math.round(typedWeight))) {
-          reps = num;
-          break;
-        }
-      }
-    }
-
-    if (!sets && reps) {
-      sets = 1;
-    }
-
-    // Clean exercise name: remove numbers, units, sets/reps words, filler words
-    const exerciseRaw = s
-      .replace(/\d+(?:\.\d+)?\s*(kg|lbs)/gi, '')
-      .replace(/\d+\s*sets?/gi, '')
-      .replace(/\d+\s*reps?/gi, '')
-      .replace(/\d+\s*[xX×]\s*\d*/gi, '')
-      .replace(/\b\d+\b/g, '')
-      .replace(/[xX×]/g, ' ')
-      .replace(/\b(?:i|did|done|completed|for|and|at|with|using|today|sets|reps|of|some|a|an|the)\b/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!exerciseRaw) continue;
-
-    const resolved = resolveExercise(exerciseRaw);
-    if (!resolved) continue;
-
-    exercises.push({
-      exercise: resolved.name,
-      muscleGroup: resolved.muscle,
-      sets: sets ?? 1,
-      reps: reps ?? 0,
-      weight: weight ?? 0,
-      unit,
-    });
-  }
+  const found = spoken.parse(raw);
+  const exercises: ParsedExercise[] = found.map(e => ({
+    exercise: e.known ? e.exercise : resolveExercise(e.exercise)?.name ?? e.exercise,
+    muscleGroup: e.known ? (EXERCISE_MAP[e.exercise.toLowerCase()] || 'Other') : (resolveExercise(e.exercise)?.muscle ?? 'Other'),
+    sets: e.sets,
+    reps: e.reps,
+    weight: e.weight,
+    unit: e.unit,
+  }));
 
   if (exercises.length === 0) {
-    return { exercises: [], raw, confidence: 'low', error: 'Could not parse any exercises. Try: "3 sets bench press 100kg 5 reps"' };
+    return { exercises: [], raw, confidence: 'low', error: 'Could not parse any exercises. Try: "bench press 60 kg 3 by 8"' };
   }
-
-  const hasWeight = exercises.every(e => e.weight > 0);
-  const confidence = hasWeight && exercises.length > 0 ? 'high' : 'medium';
-
+  const allKnown = found.every(e => e.known);
+  const confidence = allKnown && exercises.every(e => e.reps > 0) ? 'high' : found.some(e => e.known) ? 'medium' : 'low';
   return { exercises, raw, confidence };
 }

@@ -2,6 +2,7 @@ import * as SQLite from 'expo-sqlite';
 import { BODYWEIGHT_EXERCISES } from '../constants/theme';
 import { isBodyweightExercise } from '../constants/equipment';
 import { LEGACY_EXERCISE_NAMES } from '../constants/legacyExerciseNames';
+import { computeStepUpdate, StepReading, StepState, StepUpdate } from '../utils/stepMath';
 
 type DbRunResult = {
   changes: number;
@@ -56,7 +57,16 @@ export function initializeDatabase(): void {
   db.execSync(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+  `);
+  createBaseSchema(db);
 
+  runMigrations(db);
+  seedDefaults(db);
+}
+
+/** The v1 tables. Every later change is a migration (see MIGRATIONS). */
+function createBaseSchema(db: DbLike): void {
+  db.execSync(`
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -196,9 +206,10 @@ export function initializeDatabase(): void {
       exercise_name TEXT PRIMARY KEY
     );
   `);
+}
 
-  runMigrations(db);
-
+/** Rows every install needs (only added when missing). */
+function seedDefaults(db: DbLike): void {
   const goalCount = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM goals');
   if (!goalCount || goalCount.c === 0) {
     db.execSync(`
@@ -367,20 +378,41 @@ const MIGRATIONS: ((db: DbLike) => void)[] = [
     ALTER TABLE food_log ADD COLUMN carbs REAL NOT NULL DEFAULT 0;
     ALTER TABLE food_log ADD COLUMN fat REAL NOT NULL DEFAULT 0;
   `),
+  // v11: daily step count (from the phone's step sensor) and a steps goal (0 = not set yet)
+  (db) => db.execSync(`
+    ALTER TABLE daily_logs ADD COLUMN steps INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE goals ADD COLUMN steps_goal INTEGER NOT NULL DEFAULT 0;
+  `),
+  // v12: no default steps goal — test builds of v11 set 8000; clear it so the user picks one
+  (db) => db.execSync(`UPDATE goals SET steps_goal = 0 WHERE steps_goal = 8000;`),
+  // v13: muscle "sessions" count workouts, not exercises; PRs logged in lbs compare in kg
+  (db) => {
+    db.execSync(`
+      UPDATE muscle_tracker SET
+        total_sessions = (SELECT COUNT(DISTINCT e.session_id) FROM exercise_logs e WHERE e.muscle_group = muscle_tracker.muscle_group),
+        last_trained = COALESCE((SELECT MAX(e.session_date) FROM exercise_logs e WHERE e.muscle_group = muscle_tracker.muscle_group), last_trained);
+    `);
+    db.getAllSync<{ exercise_name: string }>("SELECT DISTINCT exercise_name FROM pr_entries WHERE unit='lbs'")
+      .forEach(r => syncPersonalRecord(db, r.exercise_name));
+  },
 ];
 
-function runMigrations(db: DbLike): void {
+function runMigrations(db: DbLike, upTo = MIGRATIONS.length, inTransaction = false): void {
   let version = db.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
-  while (version < MIGRATIONS.length) {
+  while (version < upTo) {
     const migrate = MIGRATIONS[version];
     const next = version + 1;
-    db.withTransactionSync(() => {
+    const step = () => {
       migrate(db);
       db.execSync(`PRAGMA user_version = ${next}`);
-    });
+    };
+    if (inTransaction) step(); else db.withTransactionSync(step);
     version = next;
   }
 }
+
+/** Database version this app expects (the newest migration). */
+export const SCHEMA_VERSION = MIGRATIONS.length;
 
 /** Local-time YYYY-MM-DD (never use toISOString for dates — it is UTC). */
 export function toDateStr(d: Date): string {
@@ -405,7 +437,9 @@ export interface Goals {
   protein_goal: number;
   calorie_goal: number;
   weight_goal: number;
+  steps_goal: number;
 }
+
 
 export function getGoals(): Goals {
   return getDb().getFirstSync<Goals>('SELECT * FROM goals ORDER BY id DESC LIMIT 1') ||
@@ -415,6 +449,7 @@ export function getGoals(): Goals {
     protein_goal: 0,
     calorie_goal: 0,
     weight_goal: 0,
+    steps_goal: 0,
   };
 }
 
@@ -434,9 +469,10 @@ export function updateGoals(g: Partial<Goals>): void {
 
   db.runSync(
     `INSERT OR REPLACE INTO goals
-     (id, water_goal, protein_goal, calorie_goal, weight_goal, updated_at)
-     VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-    [merged.water_goal, merged.protein_goal, merged.calorie_goal, merged.weight_goal]
+     (id, water_goal, protein_goal, calorie_goal, weight_goal, steps_goal, updated_at)
+     VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+    [merged.water_goal, merged.protein_goal, merged.calorie_goal, merged.weight_goal,
+     merged.steps_goal ?? 0]
   );
   // A raised (or lowered) goal changes whether today's is met
   refreshGoalFlags(todayStr());
@@ -508,6 +544,70 @@ export interface DailyLog {
   protein_goal_reached: number;
   slept_well: number;
   notes: string | null;
+  steps: number;
+}
+
+// ── Steps ───────────────────────────────────────────────────────────────────
+// The step chip reports a running total since reboot. We remember the last total
+// we read (and when), and add the difference to the day's steps.
+export const STEP_LAST_TOTAL_KEY = 'step_last_total';
+export const STEP_LAST_READ_AT_KEY = 'step_last_read_at';
+export const STEP_LAST_BOOT_COUNT_KEY = 'step_last_boot_count';
+
+function numSetting(db: DbLike, key: string): number | null {
+  const v = db.getFirstSync<{ value: string }>('SELECT value FROM settings WHERE key=?', [key])?.value;
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Saves one step-chip reading: compares it with the previous one, adds the new steps to the
+ * day(s) they fell in, and remembers this reading. All in one transaction, so the background
+ * job and the app reading at the same time can't count the same steps twice.
+ * Returns the steps added to today.
+ */
+export function recordStepReading(r: StepReading): { addedToday: number; reason: StepUpdate['reason'] } {
+  const db = getDb();
+  let addedToday = 0;
+  let reason: StepUpdate['reason'] = 'ok';
+  db.withTransactionSync(() => {
+    const prev: StepState = {
+      lastTotal: numSetting(db, STEP_LAST_TOTAL_KEY),
+      lastAt: numSetting(db, STEP_LAST_READ_AT_KEY),
+      lastBootCount: numSetting(db, STEP_LAST_BOOT_COUNT_KEY),
+    };
+    const u = computeStepUpdate(prev, r);
+    reason = u.reason;
+    const today = toDateStr(new Date(r.now));
+    for (const [day, n] of Object.entries(u.perDay)) {
+      db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [day]);
+      db.runSync('UPDATE daily_logs SET steps=steps+? WHERE log_date=?', [n, day]);
+      if (day === today) addedToday += n;
+    }
+    const save = (k: string, v: number | null) =>
+      db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k, v == null ? '' : String(v)]);
+    save(STEP_LAST_TOTAL_KEY, u.next.lastTotal);
+    save(STEP_LAST_READ_AT_KEY, u.next.lastAt);
+    save(STEP_LAST_BOOT_COUNT_KEY, u.next.lastBootCount);
+  });
+  return { addedToday, reason };
+}
+
+/** Adds steps to a day's count (today by default). Ignores zero/negative/non-finite deltas. */
+export function addSteps(delta: number, logDate?: string): void {
+  if (!Number.isFinite(delta) || delta <= 0) return;
+  const db = getDb();
+  const d = logDate || todayStr();
+  db.runSync('INSERT OR IGNORE INTO daily_logs (log_date) VALUES (?)', [d]);
+  db.runSync('UPDATE daily_logs SET steps=steps+? WHERE log_date=?', [Math.round(delta), d]);
+}
+
+/** A day's step count (today by default), without creating a log row. */
+export function getSteps(logDate?: string): number {
+  const r = getDb().getFirstSync<{ steps: number }>(
+    'SELECT steps FROM daily_logs WHERE log_date=?', [logDate || todayStr()]);
+  return r?.steps ?? 0;
 }
 
 export function getTodayLog(logDate?: string): DailyLog {
@@ -551,6 +651,19 @@ export function deleteWaterEntry(id: number): void {
     db.runSync('UPDATE daily_logs SET water_intake=MAX(0, water_intake-?) WHERE log_date=?', [row.amount_ml / 1000, row.log_date]);
     refreshGoalFlags(row.log_date);
   });
+}
+
+/** Takes back the day's most recent water entry. Returns the ml removed (0 = nothing to undo). */
+export function removeLastWater(logDate?: string): number {
+  const db = getDb();
+  const d = logDate || todayStr();
+  const last = db.getFirstSync<{ id: number; amount_ml: number }>(
+    'SELECT id, amount_ml FROM water_log WHERE log_date=? ORDER BY id DESC LIMIT 1', [d]);
+  if (!last) return 0;
+  db.runSync('DELETE FROM water_log WHERE id=?', [last.id]);
+  db.runSync('UPDATE daily_logs SET water_intake=MAX(0, water_intake-?) WHERE log_date=?', [last.amount_ml / 1000, d]);
+  refreshGoalFlags(d);
+  return last.amount_ml;
 }
 
 export function resetWater(logDate?: string): void {
@@ -637,22 +750,24 @@ export function deleteFoodEntry(id: number): void {
   });
 }
 
-/** Changes a logged food; carbs and fat keep their stored values unless given. */
 export function updateFoodEntry(
-  id: number, foodName: string, protein: number, calories: number,
-  macros: { carbs?: number; fat?: number } = {},
+  id: number, foodName: string, protein: number, calories: number, macros?: { carbs: number; fat: number },
 ): void {
   const db = getDb();
   const row = db.getFirstSync<FoodEntry>('SELECT * FROM food_log WHERE id=?', [id]);
   if (!row) return;
+  // Without new carbs/fat, scale the old ones with the calories (same food, different amount)
+  const ratio = row.calories > 0 ? calories / row.calories : 1;
+  const carbs = macros?.carbs ?? Math.round((row.carbs ?? 0) * ratio * 10) / 10;
+  const fat = macros?.fat ?? Math.round((row.fat ?? 0) * ratio * 10) / 10;
 
   db.withTransactionSync(() => {
     db.runSync('UPDATE food_log SET food_name=?, protein=?, calories=?, carbs=?, fat=? WHERE id=?', [
       foodName,
       protein,
       calories,
-      macros.carbs ?? row.carbs,
-      macros.fat ?? row.fat,
+      carbs,
+      fat,
       id,
     ]);
     const diffProt = protein - row.protein;
@@ -921,13 +1036,7 @@ function insertExercise(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [sessionId, sessionDate, exerciseName, muscleGroup, sets, reps, weight, unit]
   );
-  db.runSync('INSERT OR IGNORE INTO muscle_tracker (muscle_group) VALUES (?)', [muscleGroup]);
-  // A back-dated session never moves "last trained" back in time.
-  // (total_sessions is counted from exercise_logs on read — see getMuscleTracker.)
-  db.runSync(`UPDATE muscle_tracker SET last_trained=MAX(COALESCE(last_trained, ''), ?) WHERE muscle_group=?`, [
-    sessionDate,
-    muscleGroup,
-  ]);
+  refreshMuscle(db, muscleGroup);
   syncSessionMuscles(db, sessionId);
   checkAndUpdatePR(db, exerciseName, sessionDate, sets, reps, weight, unit);
 }
@@ -942,71 +1051,78 @@ function syncSessionMuscles(db: DbLike, sessionId: number): void {
   }
 }
 
-/**
- * After a logged set is removed or changed: drop the PR entry it created (if no other set has the
- * same values), then let the best remaining set reclaim the record.
- */
-function repairPRAfterLogChange(db: DbLike, old: ExerciseLog): void {
-  const twin = db.getFirstSync<{ id: number }>(
-    'SELECT id FROM exercise_logs WHERE exercise_name=? AND session_date=? AND weight=? AND reps=? LIMIT 1',
-    [old.exercise_name, old.session_date, old.weight, old.reps]
-  );
-  if (!twin) {
-    const entry = db.getFirstSync<{ id: number }>(
-      'SELECT id FROM pr_entries WHERE exercise_name=? AND entry_date=? AND weight=? AND reps=? ORDER BY id DESC LIMIT 1',
-      [old.exercise_name, old.session_date, old.weight, old.reps]
-    );
-    if (entry) db.runSync('DELETE FROM pr_entries WHERE id=?', [entry.id]);
-  }
-  syncPersonalRecord(db, old.exercise_name);
-
-  let best: ExerciseLog | null = null;
-  let bestScore = -Infinity;
-  for (const l of db.getAllSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE exercise_name=?', [old.exercise_name])) {
-    const score = prScore(l.exercise_name, l.weight, l.reps);
-    if (score > bestScore) { best = l; bestScore = score; }
-  }
-  if (best) checkAndUpdatePR(db, best.exercise_name, best.session_date, best.sets, best.reps, best.weight, best.unit);
-}
-
-/** Recompute everything a date's logged sets feed: last-trained, session muscles, the workout flag. */
-function repairAfterLogChange(db: DbLike, old: ExerciseLog): void {
+/** A muscle's last-trained day and number of workouts, worked out from its logs. */
+function refreshMuscle(db: DbLike, muscleGroup: string): void {
+  db.runSync('INSERT OR IGNORE INTO muscle_tracker (muscle_group) VALUES (?)', [muscleGroup]);
   db.runSync(
-    'UPDATE muscle_tracker SET last_trained=(SELECT MAX(session_date) FROM exercise_logs WHERE muscle_group=?) WHERE muscle_group=?',
-    [old.muscle_group, old.muscle_group]
+    `UPDATE muscle_tracker SET
+       total_sessions = (SELECT COUNT(DISTINCT session_id) FROM exercise_logs WHERE muscle_group=?),
+       last_trained = (SELECT MAX(session_date) FROM exercise_logs WHERE muscle_group=?)
+     WHERE muscle_group=?`,
+    [muscleGroup, muscleGroup, muscleGroup]
   );
-  const left = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_id=?', [old.session_id])?.c ?? 0;
-  if (left === 0) db.runSync('DELETE FROM workout_sessions WHERE id=?', [old.session_id]);
-  else syncSessionMuscles(db, old.session_id);
-
-  const onDate = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_date=?', [old.session_date])?.c ?? 0;
-  if (onDate === 0) db.runSync('UPDATE daily_logs SET workout_completed=0 WHERE log_date=?', [old.session_date]);
-  repairPRAfterLogChange(db, old);
 }
 
-/** Deletes one logged set and fixes the PR, muscle tracker, session and streak that came from it. */
+// ── Fixing a logged set ────────────────────────────────────────────────────
+/** After a set was changed or removed: tidy the session, the day, the muscle and the PR. */
+function afterLogChange(db: DbLike, log: ExerciseLog): void {
+  refreshMuscle(db, log.muscle_group);
+  const left = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_id=?', [log.session_id])?.c ?? 0;
+  if (left === 0) db.runSync('DELETE FROM workout_sessions WHERE id=?', [log.session_id]);
+  else syncSessionMuscles(db, log.session_id);
+  const dayLeft = db.getFirstSync<{ c: number }>('SELECT COUNT(*) as c FROM exercise_logs WHERE session_date=?', [log.session_date])?.c ?? 0;
+  if (dayLeft === 0) db.runSync('UPDATE daily_logs SET workout_completed=0 WHERE log_date=?', [log.session_date]);
+  // The best remaining set becomes the PR if nothing in the PR list beats it
+  const logs = db.getAllSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE exercise_name=? ORDER BY session_date, id', [log.exercise_name]);
+  let best: ExerciseLog | null = null, bestScore = -Infinity;
+  for (const l of logs) {
+    const sc = prScore(log.exercise_name, l.weight, l.reps, l.unit);
+    if (sc > bestScore) { best = l; bestScore = sc; }
+  }
+  syncPersonalRecord(db, log.exercise_name);
+  const pr = db.getFirstSync<PR>('SELECT * FROM personal_records WHERE exercise_name=?', [log.exercise_name]);
+  if (best && (!pr || bestScore > pr.one_rep_max)) {
+    db.runSync('INSERT INTO pr_entries (exercise_name, entry_date, weight, reps, unit) VALUES (?, ?, ?, ?, ?)',
+      [log.exercise_name, best.session_date, best.weight, best.reps, best.unit || 'kg']);
+  }
+  syncPersonalRecord(db, log.exercise_name);
+}
+
+/** The PR entry a set created automatically (same day and numbers), if any. */
+function dropAutoPREntry(db: DbLike, log: ExerciseLog): void {
+  db.runSync(
+    `DELETE FROM pr_entries WHERE id = (SELECT id FROM pr_entries
+       WHERE exercise_name=? AND entry_date=? AND weight=? AND reps=? ORDER BY id DESC LIMIT 1)`,
+    [log.exercise_name, log.session_date, log.weight, log.reps]
+  );
+}
+
+/** Removes one logged set (a typo or a misheard voice log). */
 export function deleteExerciseLog(id: number): void {
   const db = getDb();
-  const old = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
-  if (!old) return;
+  const log = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
+  if (!log) return;
   db.withTransactionSync(() => {
     db.runSync('DELETE FROM exercise_logs WHERE id=?', [id]);
-    repairAfterLogChange(db, old);
+    dropAutoPREntry(db, log);
+    afterLogChange(db, log);
   });
-  updateStreak();
 }
 
-/** Corrects a logged set's sets, reps or weight, then re-scores the exercise's PR. */
-export function updateExerciseLog(id: number, fields: { sets?: number; reps?: number; weight?: number }): void {
+/** Changes a logged set's sets, reps and weight. */
+export function updateExerciseLog(id: number, sets: number, reps: number, weight: number): void {
   const db = getDb();
-  const old = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
-  if (!old) return;
+  const log = db.getFirstSync<ExerciseLog>('SELECT * FROM exercise_logs WHERE id=?', [id]);
+  if (!log) return;
   db.withTransactionSync(() => {
-    db.runSync('UPDATE exercise_logs SET sets=?, reps=?, weight=? WHERE id=?', [
-      fields.sets ?? old.sets, fields.reps ?? old.reps, fields.weight ?? old.weight, id,
-    ]);
-    repairPRAfterLogChange(db, old);
+    db.runSync('UPDATE exercise_logs SET sets=?, reps=?, weight=? WHERE id=?', [sets, reps, weight, id]);
+    dropAutoPREntry(db, log);
+    afterLogChange(db, log);
   });
+}
+
+export function updateSessionNotes(sessionId: number, notes: string): void {
+  getDb().runSync('UPDATE workout_sessions SET notes=? WHERE id=?', [notes, sessionId]);
 }
 
 export function getSessionExercises(sessionId: number): ExerciseLog[] {
@@ -1134,9 +1250,10 @@ export function isRepsOnly(exerciseName: string): boolean {
     : BODYWEIGHT_EXERCISES.includes(exerciseName) || isBodyweightExercise(exerciseName);
 }
 
-/** Comparable PR score: max reps for reps-only lifts, Epley e1RM otherwise. */
-export function prScore(exerciseName: string, weight: number, reps: number): number {
-  return isRepsOnly(exerciseName) ? reps : calculate1RM(weight, reps);
+/** Comparable PR score: max reps for reps-only lifts, Epley e1RM in kg otherwise (lbs converted). */
+export function prScore(exerciseName: string, weight: number, reps: number, unit = 'kg'): number {
+  const kg = unit === 'lbs' ? weight * 0.45359237 : weight;
+  return isRepsOnly(exerciseName) ? reps : calculate1RM(kg, reps);
 }
 
 export interface PREntry {
@@ -1156,7 +1273,7 @@ function syncPersonalRecord(db: DbLike, exerciseName: string): void {
   let best: PREntry | null = null;
   let bestScore = -Infinity;
   for (const e of entries) {
-    const score = prScore(exerciseName, e.weight, e.reps);
+    const score = prScore(exerciseName, e.weight, e.reps, e.unit);
     if (score > bestScore) { best = e; bestScore = score; }
   }
   if (!best) {
@@ -1222,7 +1339,7 @@ function checkAndUpdatePR(
   weight: number,
   unit: string
 ): void {
-  const score = prScore(exerciseName, weight, reps);
+  const score = prScore(exerciseName, weight, reps, unit);
   const existing = db.getFirstSync<PR>('SELECT * FROM personal_records WHERE exercise_name=?', [exerciseName]);
   if (!existing || score > existing.one_rep_max) {
     db.runSync(
@@ -1390,9 +1507,6 @@ export interface Streak {
   longest_streak: number;
 }
 
-/** With no weekly plan, this many days in a row without a workout still keep the streak. */
-const UNPLANNED_REST_DAYS = 2;
-
 /**
  * Every date a workout was logged, the exercises planned per weekday (not 'Rest' days) and the
  * exercises skipped per date.
@@ -1426,7 +1540,7 @@ export type StreakDayStatus = 'done' | 'rest' | 'missed' | 'pending' | 'future' 
  * How a day counts for the streak: trained ('done'), a rest day, a day with nothing planned or
  * one whose every exercise was skipped with the trash ('rest' — keeps the streak), a planned day
  * with nothing logged ('missed' — breaks it), today still to train ('pending').
- * With no weekly plan at all, only the first UNPLANNED_REST_DAYS days after a workout are rest.
+ * With no weekly plan at all, only the first 2 days after a workout are rest.
  * Days before the first ever workout are 'none'.
  */
 function streakDayStatus(d: Date, inputs: ReturnType<typeof streakInputs>): StreakDayStatus {
@@ -1436,12 +1550,10 @@ function streakDayStatus(d: Date, inputs: ReturnType<typeof streakInputs>): Stre
   if (inputs.done.has(ds)) return 'done';
   if (!inputs.earliest || ds < inputs.earliest) return 'none';
   if (inputs.planned.size === 0) {
-    for (let k = 1; k <= UNPLANNED_REST_DAYS; k++) {
-      const prev = new Date(d);
-      prev.setDate(d.getDate() - k);
-      if (inputs.done.has(toDateStr(prev))) return 'rest';
-    }
-    return ds === today ? 'pending' : 'missed';
+    // No plan at all: up to 2 rest days in a row keep the streak, a third breaks it
+    if (ds === today) return 'pending';
+    const back = (n: number) => { const x = new Date(d); x.setDate(x.getDate() - n); return toDateStr(x); };
+    return inputs.done.has(back(1)) || inputs.done.has(back(2)) ? 'rest' : 'missed';
   }
   const planned = inputs.planned.get(DAY_NAMES[d.getDay()]) ?? [];
   const skipped = new Set(inputs.skips[ds] ?? []);
@@ -1629,6 +1741,90 @@ export function getProgressPhotoDates(): string[] {
     'SELECT DISTINCT photo_date FROM progress_photos ORDER BY photo_date ASC'
   );
   return rows.map(r => r.photo_date);
+}
+
+// ── Backup export ──────────────────────────────────────────────────────────
+/** Settings that only make sense on this phone, so they're left out of a backup file. */
+export const DEVICE_ONLY_SETTINGS = [
+  'install_time', 'step_last_total', 'step_last_read_at', 'step_last_boot_count',
+  'steps_battery_asked', 'steps_autostart_tip', 'profile_pic',
+];
+
+/** Every row of every app table, plus the schema version, for a backup file. */
+export function exportAllTables(): { schemaVersion: number; tables: Record<string, any[]> } {
+  const db = getDb();
+  const schemaVersion = db.getFirstSync<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
+  const names = db.getAllSync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+  ).map(r => r.name);
+  const tables: Record<string, any[]> = {};
+  for (const name of names) {
+    let rows = db.getAllSync<any>(`SELECT * FROM "${name}"`);
+    if (name === 'settings') rows = rows.filter(r => !DEVICE_ONLY_SETTINGS.includes(r.key));
+    tables[name] = rows;
+  }
+  return { schemaVersion, tables };
+}
+
+/** Settings kept from THIS phone when a backup is imported (phone preferences, not data). */
+const KEEP_ON_IMPORT = ['dark_mode', 'profile_pic', 'install_time', 'steps_battery_asked', 'steps_autostart_tip'];
+
+/**
+ * Replaces ALL app data with a backup's tables, in one transaction (any error = nothing changes).
+ *
+ * The backup may come from an older app version. So the database is rebuilt at the backup's
+ * version (base tables + migrations up to it), the backup's rows go in, and then the remaining
+ * migrations run, exactly like an app update would upgrade that data.
+ */
+export function importAllTables(schemaVersion: number, tables: Record<string, any[]>): void {
+  const db = getDb();
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1) throw new Error('bad_schema');
+  if (schemaVersion > MIGRATIONS.length) throw new Error('newer_schema');
+
+  const kept = db.getAllSync<{ key: string; value: string }>(
+    `SELECT key, value FROM settings WHERE key IN (${KEEP_ON_IMPORT.map(() => '?').join(',')})`, KEEP_ON_IMPORT);
+
+  const appTables = () => db.getAllSync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+  ).map(r => r.name);
+
+  db.withTransactionSync(() => {
+    for (const t of appTables()) db.execSync(`DROP TABLE IF EXISTS "${t}"`);
+    db.execSync('PRAGMA user_version = 0');
+    createBaseSchema(db);
+    runMigrations(db, schemaVersion, true);
+    // Migrations add starter rows; the backup's rows replace them
+    for (const t of appTables()) db.execSync(`DELETE FROM "${t}"`);
+
+    const existing = new Set(appTables());
+    for (const [table, rows] of Object.entries(tables)) {
+      if (!existing.has(table) || !Array.isArray(rows)) continue;
+      const cols = new Set(db.getAllSync<{ name: string }>(`PRAGMA table_info("${table}")`).map(c => c.name));
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const keys = Object.keys(row).filter(k => cols.has(k));
+        if (!keys.length) continue;
+        db.runSync(
+          `INSERT OR REPLACE INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`,
+          keys.map(k => row[k])
+        );
+      }
+    }
+
+    runMigrations(db, MIGRATIONS.length, true);
+    for (const k of kept) db.runSync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k.key, k.value]);
+  });
+  seedDefaults(db); // anything a backup lacks (e.g. no goals row) gets its default
+}
+
+/** Points a progress photo row at a new file. */
+export function setProgressPhotoUri(id: number, uri: string): void {
+  getDb().runSync('UPDATE progress_photos SET uri=? WHERE id=?', [uri, id]);
+}
+
+/** Every progress photo row (id + file), e.g. to drop rows whose file is gone after a restore. */
+export function getAllProgressPhotoRows(): { id: number; uri: string }[] {
+  return getDb().getAllSync<{ id: number; uri: string }>('SELECT id, uri FROM progress_photos');
 }
 
 export function deleteProgressPhoto(id: number, uri: string): void {

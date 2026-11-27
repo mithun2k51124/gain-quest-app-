@@ -6,13 +6,13 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, Modal, StyleSheet,
   Animated, Dimensions, Platform, ScrollView, KeyboardAvoidingView,
-  Easing, Keyboard,
+  Easing, Keyboard, Linking,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../contexts/ThemeContext';
-import { ParsedExercise, toKg } from '../utils/workoutParser';
+import { ParsedExercise, workoutScore } from '../utils/workoutParser';
 import {
   queryFitnessAI,
   ParsedFoodItem,
@@ -23,7 +23,8 @@ import {
   addFood,
 } from '../db/database';
 import { logError } from '../utils/logError';
-import { TapLogger, TapEntry } from './TapLogger';
+import { TapLogger, TapEntry, bodyGroupOf } from './TapLogger';
+import { emitAppEvent, onAppEvent } from '../utils/appEvents';
 import { BAR_HEIGHT } from './AnimatedTabBar';
 
 const { height: SH, width: SW } = Dimensions.get('window');
@@ -42,13 +43,33 @@ try {
 
 const VOICE_AVAILABLE = !!SpeechModule;
 
+// Words the recogniser should expect (Android 13+ and iOS use these as hints)
+const VOICE_HINTS = [
+  'bench press', 'incline bench press', 'squat', 'deadlift', 'romanian deadlift', 'overhead press',
+  'shoulder press', 'lat pulldown', 'pull ups', 'push ups', 'chin ups', 'dips', 'barbell row', 'cable row',
+  'bicep curl', 'hammer curl', 'preacher curl', 'tricep pushdown', 'skull crusher', 'lateral raise',
+  'face pull', 'leg press', 'leg curl', 'leg extension', 'calf raise', 'lunges', 'hip thrust', 'chest fly',
+  'pec deck', 'cable crossover', 'shrugs', 'plank', 'crunches', 'dumbbell', 'barbell', 'kg', 'kilo',
+  'sets', 'reps', 'protein', 'calories', 'roti', 'paneer', 'dal',
+];
+
+/** Of the versions the recogniser heard, the one that reads best as a workout (else its first guess). */
+function pickBest(alts: string[]): string {
+  let best = alts[0], bestScore = workoutScore(alts[0]);
+  for (const a of alts.slice(1)) {
+    const sc = workoutScore(a);
+    if (sc > bestScore) { best = a; bestScore = sc; }
+  }
+  return best;
+}
+
 // Tap = the body map, logged with fingers only; Voice and Type go through the AI parser
 type LogMode = 'tap' | 'voice' | 'type';
 const MODE_KEY = 'logit_mode';
 const MODES: { key: LogMode; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
   { key: 'tap', label: 'Tap', icon: 'body' },
   { key: 'voice', label: 'Voice', icon: 'mic' },
-  { key: 'type', label: 'Type / Ask', icon: 'chatbox-ellipses' },
+  { key: 'type', label: 'Ask / Type', icon: 'search' },
 ];
 
 /** The mode used last time (Tap the first time). */
@@ -138,37 +159,52 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   const successOpacity  = useRef(new Animated.Value(0)).current;
   const inputRef        = useRef<TextInput>(null);
 
-  // Eager microphone permission check
+  // Only CHECK the microphone permission here. It's asked for when the user opens the voice
+  // logger or taps the mic, never on app start.
   useEffect(() => {
     if (!VOICE_AVAILABLE) return;
-    (async () => {
-      try {
-        const existing = await SpeechModule.getPermissionsAsync();
-        if (existing.granted) {
-          setHasPermission(true);
-        } else if (existing.canAskAgain !== false) {
-          const { granted } = await SpeechModule.requestPermissionsAsync();
-          setHasPermission(granted);
-        }
-      } catch {
-        try {
-          const { granted } = await SpeechModule.requestPermissionsAsync();
-          setHasPermission(granted);
-        } catch {
-          setHasPermission(false);
-        }
-      }
-    })();
+    SpeechModule.getPermissionsAsync()
+      .then((p: { granted: boolean }) => setHasPermission(p.granted))
+      .catch(() => setHasPermission(false));
   }, []);
 
-  // ── Voice events ────────────────────────────────────────────────────────────
+  // ── Voice ─────────────────────────────────────────────────────────────────
+  // Listens in Indian English (falls back to US English if the phone lacks it), keeps listening
+  // through short pauses, and finishes ~2 s after you stop talking (or when you tap stop).
+  const [lastQuery, setLastQuery] = useState<{ text: string; byVoice: boolean } | null>(null);
+  const phaseRef = useRef<Phase>('idle');
+  useEffect(() => { phaseRef.current = phase; }, [phase]);
+  const finalTextRef = useRef('');   // the finished parts of what was said
+  const silenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const langRef = useRef('en-IN');
+  const doneRef = useRef(true);      // this listening session was already handled
+
+  const clearSilence = () => {
+    if (silenceTimer.current) { clearTimeout(silenceTimer.current); silenceTimer.current = null; }
+  };
+
+  const finishListening = () => {
+    clearSilence();
+    if (doneRef.current) return;
+    doneRef.current = true;
+    try { SpeechModule?.stop(); } catch (e) { logError('stopListening', e); }
+    const text = transcriptRef.current.trim();
+    if (text) processInput(text, true);
+    else { setPhase('idle'); setParseError("Didn't catch that. Tap the mic and try again."); }
+  };
+
   useSafeVoiceEvent('result', (e: any) => {
-    const t = e.results?.[0]?.transcript || '';
-    if (t) {
-      transcriptRef.current = t;
-      setTranscript(t);
-      setInputText(t);
-    }
+    if (doneRef.current) return;
+    const alts: string[] = (e.results ?? []).map((r: any) => String(r?.transcript ?? '').trim()).filter(Boolean);
+    if (!alts.length) return;
+    const heard = e.isFinal ? pickBest(alts) : alts[0];
+    const full = `${finalTextRef.current} ${heard}`.trim();
+    if (e.isFinal) finalTextRef.current = full;
+    transcriptRef.current = full;
+    setTranscript(full);
+    // A short pause after speaking = finished
+    clearSilence();
+    silenceTimer.current = setTimeout(finishListening, e.isFinal ? 1800 : 2600);
   });
 
   useSafeVoiceEvent('volumechange', (e: any) => {
@@ -184,27 +220,27 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   });
 
   useSafeVoiceEvent('end', () => {
-    if (phase === 'listening') {
-      setTimeout(() => {
-        const text = transcriptRef.current.trim() || transcript.trim() || inputText.trim();
-        if (text) {
-          processInput(text);
-        } else {
-          setPhase('idle');
-        }
-      }, 350);
-    }
+    if (!doneRef.current) setTimeout(finishListening, 250);
   });
 
-  useSafeVoiceEvent('error', () => {
-    if (phase === 'listening') {
-      const text = transcriptRef.current.trim() || transcript.trim() || inputText.trim();
-      if (text) {
-        processInput(text);
-      } else {
-        setPhase('idle');
-      }
+  useSafeVoiceEvent('error', (e: any) => {
+    if (doneRef.current) return;
+    const code = e?.error;
+    if (code === 'language-not-supported' && langRef.current !== 'en-US') {
+      langRef.current = 'en-US';
+      startRecognizer();
+      return;
     }
+    if (!transcriptRef.current.trim()) {
+      clearSilence();
+      doneRef.current = true;
+      setPhase('idle');
+      setParseError(code === 'network' ? 'Voice needs internet on this phone. You can type instead.'
+        : code === 'not-allowed' ? 'Allow the microphone for GainQuest in your phone settings.'
+        : "Didn't hear anything. Tap the mic and speak a little closer.");
+      return;
+    }
+    finishListening();
   });
 
   // ── Siri/Bixby dynamic pulsing and rotating aura ────────────────────────────
@@ -318,13 +354,13 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
       }),
     ]).start();
 
-    if (VOICE_AVAILABLE && !hasPermission) {
-      try {
-        const { granted } = await SpeechModule.requestPermissionsAsync();
-        setHasPermission(granted);
-      } catch (e) { logError('micPermission', e); }
-    }
+    // The microphone is only asked for when the mic is tapped (see startListening)
   };
+
+  // Other screens can open the sheet (e.g. Workouts → Log on a day without a plan)
+  const openRef = useRef(openOverlay);
+  openRef.current = openOverlay;
+  useEffect(() => onAppEvent('openLogIt', () => openRef.current()), []);
 
   const closeOverlay = useCallback(() => {
     stopListening();
@@ -347,7 +383,38 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
     });
   }, []);
 
-  // ── Voice control: Single-Tap & High-Accuracy Free-Form Recognition ────────
+  // ── Voice control ──────────────────────────────────────────────────────────
+  const startRecognizer = () => {
+    const base = {
+      lang: langRef.current,
+      interimResults: true,
+      maxAlternatives: 5,
+      // Keep listening through pauses (Android 13+ / iOS); older Android stops after one sentence
+      continuous: Platform.OS === 'android' ? Number(Platform.Version) >= 33 : true,
+      contextualStrings: VOICE_HINTS,
+    };
+    try {
+      SpeechModule.start({
+        ...base,
+        androidIntentOptions: {
+          EXTRA_LANGUAGE_MODEL: 'free_form',
+          EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS: 2500,
+          EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS: 2000,
+        },
+        volumeChangeEventOptions: { enabled: true, intervalMillis: 50 },
+      });
+    } catch {
+      try {
+        SpeechModule.start({ lang: langRef.current, interimResults: true, maxAlternatives: 5 });
+      } catch (e) {
+        logError('startListening', e);
+        doneRef.current = true;
+        setPhase('idle');
+        setParseError('Voice is not available right now. You can type instead.');
+      }
+    }
+  };
+
   const startListening = async () => {
     if (!VOICE_AVAILABLE) {
       setMode('type');
@@ -358,45 +425,30 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
       try {
         const { granted } = await SpeechModule.requestPermissionsAsync();
         setHasPermission(granted);
-        if (!granted) return;
+        if (!granted) {
+          setParseError('Allow the microphone for GainQuest to log by voice.');
+          return;
+        }
       } catch {
         return;
       }
     }
 
+    clearSilence();
     transcriptRef.current = '';
+    finalTextRef.current = '';
+    doneRef.current = false;
     setTranscript('');
     setInputText('');
     setParseError('');
+    phaseRef.current = 'listening';
     setPhase('listening');
-
-    try {
-      SpeechModule.start({
-        lang: 'en-US',
-        interimResults: true,
-        continuous: false,
-        androidIntentOptions: {
-          EXTRA_LANGUAGE_MODEL: 'free_form',
-        },
-        volumeChangeEventOptions: {
-          enabled: true,
-          intervalMillis: 40,
-        },
-      });
-    } catch {
-      try {
-        SpeechModule.start({
-          lang: 'en-US',
-          interimResults: true,
-          continuous: false,
-        });
-      } catch {
-        setPhase('idle');
-      }
-    }
+    startRecognizer();
   };
 
   const stopListening = () => {
+    clearSilence();
+    doneRef.current = true;
     if (!VOICE_AVAILABLE) return;
     try {
       SpeechModule.stop();
@@ -404,23 +456,15 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   };
 
   const handleMicPress = () => {
-    if (phase === 'listening') {
-      stopListening();
-      const text = transcriptRef.current.trim() || transcript.trim() || inputText.trim();
-      if (text) {
-        processInput(text);
-      } else {
-        setPhase('idle');
-      }
-    } else {
-      startListening();
-    }
+    if (phase === 'listening') finishListening();
+    else startListening();
   };
 
   // ── Unified AI Processing ───────────────────────────────────────────────────
-  const processInput = async (text: string) => {
+  const processInput = async (text: string, byVoice = false) => {
     const raw = text.trim();
     if (!raw) return;
+    setLastQuery({ text: raw, byVoice });
 
     setPhase('processing');
     setParseError('');
@@ -456,7 +500,7 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
       });
       setPhase('chat');
     } catch (err: any) {
-      setParseError('Failed to process. Please try again or type directly.');
+      setParseError('Something went wrong. Please try again.');
       setPhase('idle');
     }
   };
@@ -464,10 +508,15 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
   // ── Commit Workout ──────────────────────────────────────────────────────────
   const commitWorkout = () => {
     const today = todayStr();
-    const muscleGroups = [...new Set(workoutExercises.map(p => p.muscleGroup))].join(',');
-    // Everything is stored in kg: a weight switched to lbs on this screen is converted here
-    const inKg = workoutExercises.map(e => ({ ...e, weight: toKg(e.weight, e.unit), unit: 'kg' as const }));
-    logWorkoutSession(today, muscleGroups, 'Logged via AI', inKg);
+    // Saved in kg (PRs and charts are in kg), filed under the same body groups as tap logging
+    const toSave = workoutExercises.map(p => ({
+      ...p,
+      muscleGroup: p.muscleGroup === 'Other' ? 'Other' : bodyGroupOf(p.exercise, p.muscleGroup),
+      weight: p.unit === 'lbs' ? Math.round(p.weight * 0.45359237 * 2) / 2 : p.weight,
+      unit: 'kg' as const,
+    }));
+    const muscleGroups = [...new Set(toSave.map(p => p.muscleGroup))].join(',');
+    logWorkoutSession(today, muscleGroups, 'Logged via Log it', toSave);
     updateDailyLog(today, { workout_completed: 1 });
     updateStreak();
     setSuccessInfo({
@@ -476,6 +525,7 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
     });
     setPhase('success');
     onLogged?.();
+    emitAppEvent('dataChanged');
     setTimeout(() => closeOverlay(), 2100);
   };
 
@@ -493,6 +543,7 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
     });
     setPhase('success');
     onLogged?.();
+    emitAppEvent('dataChanged');
     setTimeout(() => closeOverlay(), 2100);
   };
 
@@ -505,6 +556,7 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
     });
     setPhase('success');
     onLogged?.();
+    emitAppEvent('dataChanged');
     setTimeout(() => closeOverlay(), 2100);
   };
 
@@ -561,8 +613,10 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
           activeOpacity={1}
         >
           <View style={s.fabInner}>
-            <Ionicons name="sparkles" size={17} color="#fff" />
-            <Text style={s.fabLabel}>Log It</Text>
+            <View style={s.fabIcon}>
+              <Ionicons name="sparkles" size={14} color={C.accent} />
+            </View>
+            <Text style={s.fabLabel}>Log it</Text>
           </View>
         </TouchableOpacity>
       </Animated.View>
@@ -686,15 +740,15 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                     {/* Prompt status */}
                     <Text style={s.statusHint}>
                       {phase === 'listening'
-                        ? 'Listening… tap ■ or speak to finish'
-                        : 'Single tap mic to speak your workout, food, or question'}
+                        ? 'Listening… pause when you\'re done'
+                        : 'Tap the mic and say your workout, food or question'}
                     </Text>
 
                     {/* Live Transcript Display */}
                     {(transcript || inputText) ? (
                       <View style={s.transcriptBox}>
                         <Ionicons name="chatbubble-ellipses-outline" size={16} color={C.accent} style={{ marginTop: 2 }} />
-                        <Text style={s.transcriptTxt}>"{transcript || inputText}"</Text>
+                        <Text style={s.transcriptTxt}>{transcript || inputText}</Text>
                       </View>
                     ) : null}
 
@@ -705,68 +759,55 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                       </View>
                     ) : null}
 
-                    {/* Quick Suggestion Chips */}
-                    <View style={s.quickChipWrap}>
-                      <Text style={s.chipHeader}>TRY SAYING:</Text>
-                      <View style={s.chipsRow}>
-                        <TouchableOpacity
-                          style={s.chipPill}
-                          onPress={() => {
-                            const val = 'bench press 100kg 3 sets 8 reps';
-                            setInputText(val);
-                            processInput(val);
-                          }}
-                        >
-                          <Ionicons name="barbell-outline" size={12} color={C.accent} />
-                          <Text style={s.chipTxt}>"bench press 100kg 3x8"</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          style={s.chipPill}
-                          onPress={() => {
-                            const val = 'I ate 3 eggs and a bowl of oatmeal';
-                            setInputText(val);
-                            processInput(val);
-                          }}
-                        >
-                          <Ionicons name="restaurant-outline" size={12} color={C.protein} />
-                          <Text style={[s.chipTxt, { color: C.protein }]}>"ate 3 eggs & oatmeal"</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          style={s.chipPill}
-                          onPress={() => {
-                            const val = 'How much rest between bench press sets?';
-                            setInputText(val);
-                            processInput(val);
-                          }}
-                        >
-                          <Ionicons name="help-circle-outline" size={12} color={C.yellow} />
-                          <Text style={[s.chipTxt, { color: C.yellow }]}>"how much rest between sets?"</Text>
-                        </TouchableOpacity>
+                    {/* What you can say */}
+                    {phase !== 'listening' && (
+                      <View style={s.quickChipWrap}>
+                        <Text style={s.chipHeader}>YOU CAN SAY</Text>
+                        {[
+                          { t: 'Bench press 60 kg, 3 by 8', icon: 'barbell-outline', color: C.accent },
+                          { t: 'Squats 100 kilo 5 sets of 5, then leg press', icon: 'barbell-outline', color: C.accent },
+                          { t: 'I ate 3 eggs and 2 rotis', icon: 'restaurant-outline', color: C.protein },
+                          { t: 'How much rest between sets?', icon: 'help-circle-outline', color: C.yellow },
+                        ].map(x => (
+                          <View key={x.t} style={s.sayRow}>
+                            <Ionicons name={x.icon as any} size={14} color={x.color} />
+                            <Text style={s.sayTxt}>{x.t}</Text>
+                          </View>
+                        ))}
                       </View>
-                    </View>
+                    )}
                   </View>
                 )}
 
-                {/* ── Text / Type Mode ── */}
+                {/* ── Ask / Type: one search box, like asking Google ── */}
                 {(mode === 'type' || (mode === 'voice' && !VOICE_AVAILABLE)) && (
                   <View style={s.typeArea}>
-                    <View style={s.inputWrapper}>
-                      <Ionicons name="chatbubble-outline" size={16} color={C.muted} style={{ marginTop: 2 }} />
+                    <View style={s.searchBar}>
+                      <Ionicons name="search" size={18} color={C.muted} />
                       <TextInput
                         ref={inputRef}
-                        style={s.textInput}
-                        placeholder='Log workout ("bench press 100kg 3x8"), log food ("ate 200g chicken & rice"), or ask any fitness question...'
+                        style={s.searchInput}
+                        placeholder="Ask anything, or log a workout or meal"
                         placeholderTextColor={C.muted}
                         value={inputText}
                         onChangeText={setInputText}
-                        multiline
-                        autoFocus={false}
-                        onSubmitEditing={() => {
-                          if (inputText.trim()) processInput(inputText);
-                        }}
+                        returnKeyType="search"
+                        blurOnSubmit
+                        onSubmitEditing={() => { if (inputText.trim()) processInput(inputText); }}
                       />
+                      {inputText.length > 0 && (
+                        <TouchableOpacity onPress={() => setInputText('')} hitSlop={10} accessibilityLabel="Clear">
+                          <Ionicons name="close-circle" size={18} color={C.muted} />
+                        </TouchableOpacity>
+                      )}
+                      <TouchableOpacity
+                        style={[s.searchGo, !inputText.trim() && { opacity: 0.35 }]}
+                        onPress={() => { if (inputText.trim()) processInput(inputText); }}
+                        disabled={!inputText.trim()}
+                        accessibilityLabel="Go"
+                      >
+                        <Ionicons name="arrow-forward" size={18} color="#fff" />
+                      </TouchableOpacity>
                     </View>
 
                     {parseError ? (
@@ -776,40 +817,24 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                       </View>
                     ) : null}
 
-                    <TouchableOpacity
-                      style={[s.submitBtn, !inputText.trim() && { opacity: 0.4 }]}
-                      onPress={() => {
-                        if (inputText.trim()) processInput(inputText);
-                      }}
-                      disabled={!inputText.trim()}
-                      activeOpacity={0.85}
-                    >
-                      <Ionicons name="sparkles" size={18} color="#fff" />
-                      <Text style={s.submitTxt}>Send to AI</Text>
-                    </TouchableOpacity>
-
-                    {/* Horizontal scroll pills */}
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingTop: 14 }}>
-                      {[
-                        { label: 'bench press 100kg 3x8', icon: 'barbell-outline', color: C.accent },
-                        { label: 'ate 200g chicken & rice', icon: 'restaurant-outline', color: C.protein },
-                        { label: 'how to improve bench press?', icon: 'help-circle-outline', color: C.yellow },
-                        { label: 'squats 120kg 4 sets 6 reps', icon: 'barbell-outline', color: C.accent },
-                        { label: 'protein shake with 30g protein', icon: 'nutrition-outline', color: C.calories },
-                      ].map((item, idx) => (
-                        <TouchableOpacity
-                          key={idx}
-                          style={s.hintPill}
-                          onPress={() => {
-                            setInputText(item.label);
-                            processInput(item.label);
-                          }}
-                        >
-                          <Ionicons name={item.icon as any} size={12} color={item.color} />
-                          <Text style={[s.hintTxt, { color: item.color }]}>{item.label}</Text>
-                        </TouchableOpacity>
-                      ))}
-                    </ScrollView>
+                    <Text style={[s.chipHeader, { marginTop: 18 }]}>TRY</Text>
+                    {[
+                      { label: 'How to do a proper deadlift?', icon: 'help-circle-outline', color: C.yellow },
+                      { label: 'How much protein do I need?', icon: 'help-circle-outline', color: C.yellow },
+                      { label: 'Bench press 60 kg 3x8', icon: 'barbell-outline', color: C.accent },
+                      { label: 'Ate 200g chicken and rice', icon: 'restaurant-outline', color: C.protein },
+                    ].map(item => (
+                      <TouchableOpacity
+                        key={item.label}
+                        style={s.suggestRow}
+                        activeOpacity={0.7}
+                        onPress={() => { setInputText(item.label); processInput(item.label); }}
+                      >
+                        <Ionicons name={item.icon as any} size={16} color={item.color} />
+                        <Text style={s.suggestTxt}>{item.label}</Text>
+                        <Ionicons name="arrow-up-outline" size={15} color={C.muted} style={{ transform: [{ rotate: '-45deg' }] }} />
+                      </TouchableOpacity>
+                    ))}
                   </View>
                 )}
               </View>
@@ -824,8 +849,8 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                     <Ionicons name="sparkles" size={26} color={C.accent} />
                   </View>
                 </Animated.View>
-                <Text style={[s.processingTitle, { marginTop: 20 }]}>Searching Online…</Text>
-                <Text style={s.processingSubtitle}>Fetching live info from the internet</Text>
+                <Text style={[s.processingTitle, { marginTop: 20 }]}>Working on it…</Text>
+                {lastQuery && <Text style={s.processingSubtitle} numberOfLines={2}>{lastQuery.text}</Text>}
               </View>
             )}
 
@@ -841,6 +866,9 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                   </Text>
                 </View>
 
+                {lastQuery?.byVoice && (
+                  <Text style={s.heardTxt} numberOfLines={2}>Heard: “{lastQuery.text}”</Text>
+                )}
                 <ScrollView style={{ maxHeight: 290 }} showsVerticalScrollIndicator={false}>
                   {workoutExercises.map((ex, i) => (
                     <View key={i} style={s.itemCard}>
@@ -926,6 +954,9 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                   </TouchableOpacity>
                 </View>
 
+                {lastQuery?.byVoice && (
+                  <Text style={s.heardTxt} numberOfLines={2}>Heard: “{lastQuery.text}”</Text>
+                )}
                 {/* Macro Summary Header */}
                 <View style={s.macroSummaryBar}>
                   <View style={s.macroCol}>
@@ -1005,35 +1036,44 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
               </View>
             )}
 
-            {/* ── CHATBOT VIEW ── */}
+            {/* ── ANSWER VIEW ── */}
             {phase === 'chat' && chatMessage && (
               <View style={s.body}>
-                <View style={s.chatHeader}>
-                  <View style={s.chatBadge}>
-                    <Ionicons name="bulb-outline" size={14} color={C.yellow} />
-                    <Text style={s.chatBadgeTxt}>{chatMessage.topic || 'Fitness Advice'}</Text>
+                {lastQuery && (
+                  <View style={s.askedRow}>
+                    <Ionicons name={lastQuery.byVoice ? 'mic-outline' : 'search'} size={15} color={C.muted} />
+                    <Text style={s.askedTxt} numberOfLines={2}>{lastQuery.text}</Text>
                   </View>
-                  <TouchableOpacity onPress={() => setPhase('idle')} style={s.chatResetBtn}>
-                    <Ionicons name="refresh-outline" size={16} color={C.muted} />
-                    <Text style={s.chatResetTxt}>New Query</Text>
-                  </TouchableOpacity>
-                </View>
+                )}
 
-                {/* AI Answer Bubble */}
-                <ScrollView style={{ maxHeight: 280 }} showsVerticalScrollIndicator={false}>
+                <ScrollView style={{ maxHeight: 300 }} showsVerticalScrollIndicator={false}>
                   <View style={s.chatCard}>
+                    {!!chatMessage.topic && <Text style={s.chatTopic}>{chatMessage.topic}</Text>}
                     <Text style={s.chatAnswerTxt}>{chatMessage.answer}</Text>
                   </View>
                 </ScrollView>
 
-                {/* Follow-up input row */}
+                {lastQuery && (
+                  <TouchableOpacity
+                    style={s.googleBtn}
+                    activeOpacity={0.85}
+                    onPress={() => Linking.openURL(`https://www.google.com/search?q=${encodeURIComponent(lastQuery.text)}`).catch(e => logError('openGoogle', e))}
+                  >
+                    <Ionicons name="logo-google" size={16} color={C.accent} />
+                    <Text style={s.googleTxt}>Search on Google</Text>
+                    <Ionicons name="open-outline" size={14} color={C.muted} />
+                  </TouchableOpacity>
+                )}
+
+                {/* Ask something else */}
                 <View style={s.followupRow}>
                   <TextInput
                     style={s.followupInput}
-                    placeholder="Ask a follow-up question..."
+                    placeholder="Ask something else…"
                     placeholderTextColor={C.muted}
                     value={chatFollowup}
                     onChangeText={setChatFollowup}
+                    returnKeyType="search"
                     onSubmitEditing={() => {
                       if (chatFollowup.trim()) {
                         processInput(chatFollowup);
@@ -1041,33 +1081,26 @@ export default function AIWorkoutLogger({ onLogged }: AIWorkoutLoggerProps) {
                       }
                     }}
                   />
-                  <TouchableOpacity
-                    style={[s.followupSendBtn, !chatFollowup.trim() && { opacity: 0.4 }]}
-                    onPress={() => {
-                      if (chatFollowup.trim()) {
-                        processInput(chatFollowup);
-                        setChatFollowup('');
-                      }
-                    }}
-                    disabled={!chatFollowup.trim()}
-                  >
-                    <Ionicons name="send" size={16} color="#fff" />
-                  </TouchableOpacity>
+                  {VOICE_AVAILABLE && !chatFollowup.trim() ? (
+                    <TouchableOpacity style={s.followupSendBtn} onPress={() => { setMode('voice'); startListening(); }} accessibilityLabel="Ask by voice">
+                      <Ionicons name="mic" size={17} color="#fff" />
+                    </TouchableOpacity>
+                  ) : (
+                    <TouchableOpacity
+                      style={[s.followupSendBtn, !chatFollowup.trim() && { opacity: 0.4 }]}
+                      onPress={() => {
+                        if (chatFollowup.trim()) {
+                          processInput(chatFollowup);
+                          setChatFollowup('');
+                        }
+                      }}
+                      disabled={!chatFollowup.trim()}
+                      accessibilityLabel="Ask"
+                    >
+                      <Ionicons name="arrow-forward" size={17} color="#fff" />
+                    </TouchableOpacity>
+                  )}
                 </View>
-
-                {/* Return to voice button */}
-                {VOICE_AVAILABLE && (
-                  <TouchableOpacity
-                    style={s.voiceFollowupBtn}
-                    onPress={() => {
-                      setPhase('listening');
-                      startListening();
-                    }}
-                  >
-                    <Ionicons name="mic-outline" size={16} color={C.accent} />
-                    <Text style={s.voiceFollowupTxt}>Ask by voice</Text>
-                  </TouchableOpacity>
-                )}
               </View>
             )}
 
@@ -1128,7 +1161,7 @@ function SiriWaves({ volumeAnim, C }: { volumeAnim: Animated.Value; C: any }) {
             style={[
               styles.waveBar,
               {
-                backgroundColor: i % 2 === 0 ? C.accent : '#00E5FF',
+                backgroundColor: i % 2 === 0 ? C.accent : C.accent + '88',
                 transform: [{ scaleY: heightMultiplier }],
               },
             ]}
@@ -1158,16 +1191,17 @@ const styles = StyleSheet.create({
 // ── Styles ─────────────────────────────────────────────────────────────────────
 function makeStyles(C: any, isDark: boolean) {
   const glass = {
-    backgroundColor: isDark ? 'rgba(12,12,14,0.98)' : 'rgba(244,248,255,0.98)',
+    backgroundColor: C.card,
     borderWidth: 1,
-    borderColor: isDark ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.85)',
+    borderColor: C.border,
   };
 
   return StyleSheet.create({
     fabWrapper: { position: 'absolute', alignSelf: 'center', zIndex: 999 },
-    fab:        { shadowColor: C.accent, shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.55, shadowRadius: 18, elevation: 14 },
-    fabInner:   { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.accent, paddingHorizontal: 22, paddingVertical: 13, borderRadius: 32 },
-    fabLabel:   { color: '#fff', fontWeight: '800', fontSize: 14, letterSpacing: 0.3 },
+    fab:        { shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: isDark ? 0.45 : 0.14, shadowRadius: 10, elevation: 6, borderRadius: 24 },
+    fabInner:   { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.card, paddingLeft: 7, paddingRight: 16, paddingVertical: 7, borderRadius: 24, borderWidth: 1, borderColor: C.border },
+    fabIcon:    { width: 26, height: 26, borderRadius: 13, backgroundColor: C.accent + '1F', alignItems: 'center', justifyContent: 'center' },
+    fabLabel:   { color: C.text, fontWeight: '800', fontSize: 13, letterSpacing: 0.2 },
 
     backdrop:   { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: isDark ? 'rgba(0,0,0,0.82)' : 'rgba(0,0,0,0.35)' },
     sheet:      { position: 'absolute', bottom: 0, left: 0, right: 0, ...glass, borderTopLeftRadius: 36, borderTopRightRadius: 36, paddingBottom: 36, maxHeight: SH * 0.92, overflow: 'hidden' },
@@ -1178,11 +1212,11 @@ function makeStyles(C: any, isDark: boolean) {
     headerIcon: { width: 40, height: 40, borderRadius: 14, backgroundColor: C.accentDim, alignItems: 'center', justifyContent: 'center' },
     sheetTitle: { fontSize: 17, fontWeight: '800', color: C.text },
     sheetSub:   { fontSize: 11, color: C.muted, marginTop: 1 },
-    closeBtn:   { width: 32, height: 32, borderRadius: 10, backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : C.border, alignItems: 'center', justifyContent: 'center' },
+    closeBtn:   { width: 32, height: 32, borderRadius: 10, backgroundColor: C.bg, borderWidth: 1, borderColor: C.border, alignItems: 'center', justifyContent: 'center' },
 
     body:       { paddingHorizontal: 20, paddingTop: 16 },
 
-    modeToggle: { flexDirection: 'row', backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : C.bg, borderRadius: 14, padding: 4, marginBottom: 16, gap: 4 },
+    modeToggle: { flexDirection: 'row', backgroundColor: C.bg, borderRadius: 14, padding: 4, marginBottom: 16, gap: 4, borderWidth: 1, borderColor: C.border },
     modeBtn:    { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 8, borderRadius: 11 },
     modeBtnActive: { backgroundColor: C.accent },
     modeTxt:    { fontSize: 13, fontWeight: '700', color: C.muted },
@@ -1196,15 +1230,15 @@ function makeStyles(C: any, isDark: boolean) {
       height: 154,
       borderRadius: 77,
       borderWidth: 2,
-      borderColor: 'rgba(0, 229, 255, 0.4)',
-      backgroundColor: isDark ? 'rgba(124, 77, 255, 0.18)' : 'rgba(0, 229, 255, 0.15)',
+      borderColor: C.accent + '55',
+      backgroundColor: C.accent + '14',
     },
     siriAuraMid: {
       position: 'absolute',
       width: 120,
       height: 120,
       borderRadius: 60,
-      backgroundColor: isDark ? 'rgba(255, 64, 129, 0.22)' : 'rgba(124, 77, 255, 0.25)',
+      backgroundColor: C.accent + '26',
     },
     siriOrb: {
       width: 86,
@@ -1220,8 +1254,8 @@ function makeStyles(C: any, isDark: boolean) {
       shadowRadius: 18,
     },
     siriOrbListening: {
-      backgroundColor: '#FF3B30',
-      shadowColor: '#FF3B30',
+      backgroundColor: C.red,
+      shadowColor: C.red,
     },
 
     statusHint:  { fontSize: 13, color: C.muted, textAlign: 'center', marginTop: 6, fontWeight: '600', lineHeight: 18 },
@@ -1243,7 +1277,10 @@ function makeStyles(C: any, isDark: boolean) {
     errorBox:    { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.redDim, borderRadius: 12, padding: 10, marginTop: 10, width: '100%' },
     errorTxt:    { fontSize: 12, color: C.red, flex: 1, fontWeight: '600' },
 
-    quickChipWrap: { width: '100%', marginTop: 16 },
+    quickChipWrap: { width: '100%', marginTop: 18 },
+    sayRow:        { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: C.border },
+    sayTxt:        { fontSize: 13, color: C.textSub ?? C.text, fontWeight: '600', flex: 1 },
+    heardTxt:      { fontSize: 12, color: C.muted, fontStyle: 'italic', marginBottom: 10, marginTop: -4 },
     chipHeader:    { fontSize: 10, fontWeight: '800', color: C.muted, letterSpacing: 0.8, marginBottom: 8 },
     chipsRow:      { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
     chipPill:      { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : C.bg, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderColor: isDark ? 'rgba(255,255,255,0.08)' : C.border },
@@ -1251,6 +1288,11 @@ function makeStyles(C: any, isDark: boolean) {
 
     // Type Area
     typeArea:    { paddingBottom: 10 },
+    searchBar:   { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: C.bg, borderRadius: 26, paddingLeft: 16, paddingRight: 5, paddingVertical: 5, borderWidth: 1.5, borderColor: C.border, minHeight: 52 },
+    searchInput: { flex: 1, fontSize: 15, color: C.text, fontWeight: '600', paddingVertical: 8 },
+    searchGo:    { width: 40, height: 40, borderRadius: 20, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
+    suggestRow:  { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.border },
+    suggestTxt:  { flex: 1, fontSize: 14, color: C.text, fontWeight: '600' },
     inputWrapper:{ flexDirection: 'row', alignItems: 'flex-start', gap: 10, backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : C.bg, borderRadius: 18, padding: 14, borderWidth: 1.5, borderColor: C.border, minHeight: 90 },
     textInput:   { flex: 1, fontSize: 14, color: C.text, textAlignVertical: 'top', lineHeight: 21 },
     submitBtn:   { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: C.accent, borderRadius: 16, paddingVertical: 14, marginTop: 12, elevation: 8, shadowColor: C.accent, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.4, shadowRadius: 10 },
@@ -1308,12 +1350,17 @@ function makeStyles(C: any, isDark: boolean) {
     chatBadgeTxt:{ fontSize: 11, fontWeight: '700', color: C.yellow },
     chatResetBtn:{ flexDirection: 'row', alignItems: 'center', gap: 4 },
     chatResetTxt:{ fontSize: 12, color: C.muted, fontWeight: '600' },
-    chatCard:    { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : C.bg, borderRadius: 18, padding: 16, borderWidth: 1, borderColor: isDark ? 'rgba(255,255,255,0.09)' : C.border },
+    chatCard:    { backgroundColor: C.bg, borderRadius: 18, padding: 16, borderWidth: 1, borderColor: C.border },
+    chatTopic:   { fontSize: 16, fontWeight: '800', color: C.text, marginBottom: 8 },
     chatAnswerTxt:{ fontSize: 14, lineHeight: 22, color: C.text, fontWeight: '400' },
+    askedRow:    { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
+    askedTxt:    { flex: 1, fontSize: 14, fontWeight: '700', color: C.muted },
+    googleBtn:   { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 12, paddingVertical: 12, borderRadius: 14, borderWidth: 1.5, borderColor: C.border, backgroundColor: C.bg },
+    googleTxt:   { fontSize: 14, fontWeight: '800', color: C.accent },
 
     followupRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12 },
-    followupInput:{ flex: 1, backgroundColor: isDark ? 'rgba(255,255,255,0.07)' : C.bg, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10, fontSize: 13, color: C.text, borderWidth: 1, borderColor: isDark ? 'rgba(255,255,255,0.1)' : C.border },
-    followupSendBtn: { width: 40, height: 40, borderRadius: 13, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
+    followupInput:{ flex: 1, backgroundColor: C.bg, borderRadius: 22, paddingHorizontal: 16, paddingVertical: 10, fontSize: 14, color: C.text, borderWidth: 1.5, borderColor: C.border },
+    followupSendBtn: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
     voiceFollowupBtn:{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10, marginTop: 6 },
     voiceFollowupTxt:{ fontSize: 13, fontWeight: '700', color: C.accent },
 

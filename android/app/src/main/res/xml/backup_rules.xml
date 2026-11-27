@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto Backup (Android 6-11). Google Drive allows 25 MB per app, so only the
+     database is backed up: progress photos could push it over, and then nothing is backed up. -->
+<full-backup-content>
+  <include domain="file" path="SQLite/" />
+  <!-- Sign-in session (Friends): never leaves the phone; sign in again on a new one -->
+  <exclude domain="file" path="SQLite/ExpoSQLiteStorage" />
+  <exclude domain="file" path="SQLite/ExpoSQLiteStorage-wal" />
+  <exclude domain="file" path="SQLite/ExpoSQLiteStorage-shm" />
+</full-backup-content>

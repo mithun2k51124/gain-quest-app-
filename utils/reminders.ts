@@ -100,12 +100,53 @@ function contentFor(
   }
 }
 
+// ── Backup reminder ───────────────────────────────────────────────────────────
+// One notification 30 days after the last backup file (or after this feature first ran, if
+// there's never been one), at 7 pm. If it fires and no backup follows, the next is 30 days later.
+const BACKUP_EVERY_MS = 30 * 86_400_000;
+const BACKUP_SINCE_KEY = 'backup_reminder_since';
+const BACKUP_SCHEDULED_KEY = 'backup_reminder_at';
+
+/** When the backup reminder should fire next (ms). */
+export function nextBackupReminderAt(now = Date.now()): number {
+  let since = Number(getSetting(BACKUP_SINCE_KEY, '')) || 0;
+  if (!since) { since = now; setSetting(BACKUP_SINCE_KEY, String(now)); }
+  const base = Number(getSetting('last_backup_at', '')) || since;
+  let due = base + BACKUP_EVERY_MS;
+  // Already reminded for this stretch (it fired, still no backup): wait another 30 days
+  const prev = Number(getSetting(BACKUP_SCHEDULED_KEY, '')) || 0;
+  if (prev && prev <= now && prev >= due - 86_400_000) due = prev + BACKUP_EVERY_MS;
+  const d = new Date(Math.max(due, now));
+  let fire = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 19, 0, 0).getTime();
+  if (fire <= now + 30_000) fire += 86_400_000;
+  return fire;
+}
+
+async function scheduleBackupReminder(N: typeof NotificationsModule): Promise<void> {
+  const fire = nextBackupReminderAt();
+  setSetting(BACKUP_SCHEDULED_KEY, String(fire));
+  const last = Number(getSetting('last_backup_at', '')) || 0;
+  await N.scheduleNotificationAsync({
+    content: {
+      title: 'Back up your GainQuest data',
+      body: last
+        ? `It's been ${Math.round((fire - last) / 86_400_000)} days since your last backup. Tap to save one.`
+        : "You haven't saved a backup yet. Tap to save one, so your progress is safe.",
+      color: ACCENT,
+      data: { kind: 'backup' },
+    },
+    trigger: { type: N.SchedulableTriggerInputTypes.DATE, date: new Date(fire), channelId: CHANNEL_ID },
+  });
+}
+
 async function doReschedule(): Promise<void> {
   if (!Notifications) return;
   await Notifications.cancelAllScheduledNotificationsAsync();
-  if (!remindersEnabled()) return;
   const { granted } = await Notifications.getPermissionsAsync();
   if (!granted) return;
+  // The backup reminder only needs the permission, not the habit reminders switched on
+  await scheduleBackupReminder(Notifications).catch(e => logError('backupReminder', e));
+  if (!remindersEnabled()) return;
 
   const reminders = getReminders().filter(r => r.enabled);
   if (!reminders.length) return;

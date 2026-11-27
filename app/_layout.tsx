@@ -14,6 +14,9 @@ import AIWorkoutLogger from '../components/AIWorkoutLogger';
 import { AnimatedTabBar, TabDef } from '../components/AnimatedTabBar';
 import { initReminders, onReminderTap } from '../utils/reminders';
 import { isSwipeLocked } from '../utils/swipeLock';
+import '../utils/stepTask'; // defines the background step job before Android runs it
+import { ensureStepJob } from '../utils/stepPermission';
+import { handleRestoreIfNeeded } from '../utils/backup';
 import { useFonts } from 'expo-font';
 import { FONT_ASSETS } from '../constants/fonts';
 
@@ -104,7 +107,9 @@ function RootLayoutInner() {
   useEffect(() => {
     try {
       initializeDatabase();
+      handleRestoreIfNeeded(); // after a backup restore: fresh step baseline, drop missing photos
       initReminders();
+      ensureStepJob(); // background step job on only while steps are on and allowed
       const done = getOnboardingComplete();
       setShowOnboarding(!done);
       setReady(true);
@@ -120,11 +125,12 @@ function RootLayoutInner() {
       // Small delay so the navigator is mounted when the app was launched by the tap
       setTimeout(() => {
         const t = String(Date.now());
-        switch (kind) {
+        switch (kind as string) {
           case 'water':    router.navigate({ pathname: '/tracker', params: { openSection: 'water', t } } as any); break;
           case 'protein':  router.navigate({ pathname: '/tracker', params: { openSection: 'nutrition', t } } as any); break;
           case 'supplement': router.navigate({ pathname: '/tracker', params: { openSection: 'supplements', t } } as any); break;
           case 'workout':  router.navigate({ pathname: '/workouts', params: { openTab: 'Log' } } as any); break;
+          case 'backup':   router.navigate('/settings' as any); break; // monthly backup reminder
           default: break; // custom: just open the app
         }
       }, 300);
@@ -169,6 +175,8 @@ function RootLayoutInner() {
         <Tabs.Screen name="settings" options={{ href: null, title: 'Settings' }} />
         {/* Analytics opens from the chart button in the Home header */}
         <Tabs.Screen name="analytics" options={{ href: null, title: 'Analytics' }} />
+        {/* Friends & step challenges open from the Friends card on Home */}
+        <Tabs.Screen name="friends" options={{ href: null, title: 'Friends' }} />
       </Tabs>
         </View>
       </GestureDetector>

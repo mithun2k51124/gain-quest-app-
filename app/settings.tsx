@@ -21,6 +21,11 @@ import { HeaderBack } from '../components/HeaderBack';
 import { TITLE_STYLE } from '../constants/fonts';
 import { SheetScroll, SheetInput } from '../components/SheetKeyboard';
 import { RefreshScrollView } from '../components/PullToRefresh';
+import { useTurnOnSteps, StepsGoalModal, formatK } from '../components/StepsWidget';
+import { AccountCard } from '../components/AccountCard';
+import { disableSteps, stepsEnabledSetting, hasActivityPermission } from '../utils/stepPermission';
+import { getStepMode } from '../modules/step-counter';
+import { exportBackup, estimateBackupSize, formatBytes, lastBackupAt, pickBackupFile, restoreBackup } from '../utils/backup';
 
 // Option generators
 const range = (start: number, end: number, step = 1) => {
@@ -45,9 +50,19 @@ export default function SettingsScreen() {
   const [profilePic, setProfilePic] = useState<string | null>(null);
   const [editProfileVisible, setEditProfileVisible] = useState(false);
   const [editNameText, setEditNameText] = useState('');
+  const stepsSupported = getStepMode() !== 'none';
+  const [stepsOn, setStepsOn] = useState(false);
+  const [stepsGoalOpen, setStepsGoalOpen] = useState(false);
+  const turnOnSteps = useTurnOnSteps();
+  const [lastBackup, setLastBackup] = useState(0);
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const load = useCallback(() => {
     setGoals(getGoals());
+    setLastBackup(lastBackupAt());
+    // On only if turned on here AND the permission is still allowed in phone settings
+    if (stepsEnabledSetting()) hasActivityPermission().then(setStepsOn);
+    else setStepsOn(false);
     setNameVal(getSetting('name', 'Athlete'));
     setProfilePic(getSetting('profile_pic', '') || null);
   }, []);
@@ -68,6 +83,93 @@ export default function SettingsScreen() {
     updateGoals({ [key]: val });
     setGoals(getGoals());
   };
+
+  const runExport = async (withPhotos: boolean) => {
+    setBackupBusy(true);
+    try {
+      const ok = await exportBackup(withPhotos);
+      if (!ok) showAlert('Not available', "Sharing isn't available on this phone.");
+      setLastBackup(lastBackupAt());
+    } catch (e) {
+      logError('exportBackup', e);
+      showAlert('Backup failed', 'Could not create the backup file. Please try again.');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (backupBusy) return;
+    setBackupBusy(true);
+    let size;
+    try { size = await estimateBackupSize(); } finally { setBackupBusy(false); }
+    if (!size || size.photoCount === 0) { runExport(false); return; }
+    showAlert(
+      'Include progress photos?',
+      `You have ${size.photoCount} progress photo${size.photoCount === 1 ? '' : 's'}. With photos the file is bigger and may be too large for WhatsApp or email.`,
+      [
+        { text: `No (${formatBytes(size.withoutPhotos)})`, onPress: () => runExport(false) },
+        { text: `Yes (${formatBytes(size.withPhotos)})`, onPress: () => runExport(true) },
+      ]
+    );
+  };
+
+  const handleImport = async () => {
+    if (backupBusy) return;
+    let picked;
+    try {
+      picked = await pickBackupFile();
+    } catch (e) {
+      logError('pickBackup', e);
+      showAlert('Could not open the file', 'Please try again.');
+      return;
+    }
+    if (!picked.ok) {
+      if (picked.reason === 'invalid') showAlert('Not a GainQuest backup', "This file isn't a GainQuest backup, so nothing was changed.");
+      if (picked.reason === 'newer') showAlert('Update GainQuest first', 'This backup was made with a newer version of GainQuest. Update the app, then import it again.');
+      return;
+    }
+    const { backup, summary } = picked;
+    const when = isNaN(summary.exportedAt.getTime()) ? 'this backup'
+      : `the backup from ${summary.exportedAt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+    const parts = [
+      `${summary.daysLogged} day${summary.daysLogged === 1 ? '' : 's'} logged`,
+      `${summary.workouts} workout${summary.workouts === 1 ? '' : 's'}`,
+      summary.photos > 0 ? `${summary.photos} photo${summary.photos === 1 ? '' : 's'}` : 'no photos',
+    ];
+    showAlert(
+      'Replace all your data?',
+      `This will replace everything in GainQuest on this phone with ${when} (${parts.join(', ')}). This can't be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Replace',
+          style: 'destructive',
+          onPress: async () => {
+            setBackupBusy(true);
+            try {
+              await restoreBackup(backup);
+              load();
+              showAlert('Backup restored ✓', 'Your data has been restored from the backup.');
+            } catch (e) {
+              logError('restoreBackup', e);
+              showAlert('Restore failed', 'Nothing was changed. The backup file may be damaged.');
+            } finally {
+              setBackupBusy(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const lastBackupText = (() => {
+    if (!lastBackup) return 'No backup yet';
+    const days = Math.floor((Date.now() - lastBackup) / 86_400_000);
+    if (days <= 0) return 'Last backup: today';
+    if (days === 1) return 'Last backup: yesterday';
+    return `Last backup: ${days} days ago`;
+  })();
 
   const handleResetData = () => {
     showAlert(
@@ -138,6 +240,18 @@ export default function SettingsScreen() {
     weight:   { opts: WEIGHT_OPTS,  key: 'weight_goal' },
   };
 
+  const toggleSteps = async () => {
+    if (stepsOn) {
+      await disableSteps();
+      setStepsOn(false);
+    } else {
+      const on = await turnOnSteps();
+      setStepsOn(on);
+      // No default goal: ask for one right after turning steps on
+      if (on && !(getGoals().steps_goal > 0)) setTimeout(() => setStepsGoalOpen(true), 400);
+    }
+  };
+
   const curModal = modal ? (modalOptions as any)[modal] : null;
 
   return (
@@ -184,6 +298,10 @@ export default function SettingsScreen() {
           </TouchableOpacity>
         </View>
 
+        {/* ── Account (optional: Friends & Leaderboard) ───────────────── */}
+        <SectionHeader title="Account" icon="person-circle-outline" />
+        <AccountCard />
+
         {/* ── Goals ────────────────────────────────────────────────────── */}
         <SectionHeader title="Daily Goals" icon="locate-outline" />
         <Card accent={C.accent}>
@@ -208,8 +326,37 @@ export default function SettingsScreen() {
               color={C.water}
               icon="scale-outline"
               onPress={() => setModal('weight')} />
+            {stepsSupported && (
+              <SelectBtn label="Steps Goal"
+                value={merged.steps_goal > 0 ? `${formatK(merged.steps_goal)} steps / day` : 'Not set'}
+                color={C.teal}
+                icon="footsteps-outline"
+                onPress={() => setStepsGoalOpen(true)} />
+            )}
           </View>
         </Card>
+
+        {/* ── Steps ────────────────────────────────────────────────────── */}
+        {stepsSupported && (
+          <>
+            <SectionHeader title="Steps" icon="footsteps-outline" />
+            <Card accent={C.teal}>
+              <View style={styles.section}>
+                <View style={styles.prefRow}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <Text style={styles.prefLabel}>Step tracking</Text>
+                    <Text style={styles.prefSub}>
+                      {getStepMode() === 'chip'
+                        ? "Counts steps with your phone's step sensor, even when the app is closed"
+                        : "Counts steps with your phone's motion sensor (shows a small notification while counting)"}
+                    </Text>
+                  </View>
+                  <Toggle value={stepsOn} onToggle={toggleSteps} />
+                </View>
+              </View>
+            </Card>
+          </>
+        )}
 
         {/* ── Preferences ──────────────────────────────────────────────── */}
         <SectionHeader title="Preferences" icon="settings-outline" />
@@ -221,6 +368,34 @@ export default function SettingsScreen() {
                 <Text style={styles.prefSub}>Switch between light and dark themes</Text>
               </View>
               <Toggle value={isDark} onToggle={toggleDark} />
+            </View>
+          </View>
+        </Card>
+
+        {/* ── Backup ───────────────────────────────────────────────────── */}
+        <SectionHeader title="Backup" icon="cloud-upload-outline" />
+        <Card accent={C.accent}>
+          <View style={styles.section}>
+            <Text style={styles.prefLabel}>{lastBackupText}</Text>
+            <Text style={[styles.prefSub, { marginTop: 2 }]}>
+              Save a backup file to Google Drive, WhatsApp or email, to keep your data safe or move it to a new phone. Import replaces all data on this phone with the backup.
+            </Text>
+            <View style={{ marginTop: 14 }}>
+              <Btn
+                label={backupBusy ? 'Working…' : 'Export backup'}
+                icon="share-outline"
+                color={C.accent}
+                onPress={handleExport}
+              />
+            </View>
+            <View style={{ marginTop: 10 }}>
+              <Btn
+                label="Import backup"
+                icon="download-outline"
+                color={C.accent}
+                outline
+                onPress={handleImport}
+              />
             </View>
           </View>
         </Card>
@@ -244,6 +419,9 @@ export default function SettingsScreen() {
         </Card>
 
       </RefreshScrollView>
+
+      <StepsGoalModal visible={stepsGoalOpen} current={merged.steps_goal || 0}
+        onClose={() => setStepsGoalOpen(false)} onSaved={() => setGoals(getGoals())} />
 
       {/* Picker modal for any goal */}
       {modal && curModal && (

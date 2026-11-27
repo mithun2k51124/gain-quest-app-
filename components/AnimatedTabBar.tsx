@@ -114,8 +114,8 @@ function TabCell({ def, color, muted, focused, onPress, onLongPress }: {
   // Becoming the active tab: the icon hops, pops and sends out a ripple
   useEffect(() => {
     if (!focused) return;
-    hop.value = withSequence(withTiming(-6, { duration: 130, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 7, stiffness: 260 }));
-    pop.value = withSequence(withTiming(1.22, { duration: 130 }), withSpring(1, { damping: 6, stiffness: 240 }));
+    hop.value = withSequence(withTiming(-6, { duration: 130, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 16, stiffness: 260 }));
+    pop.value = withSequence(withTiming(1.22, { duration: 130 }), withSpring(1, { damping: 14, stiffness: 240 }));
     ripple.value = 0;
     ripple.value = withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
   }, [focused, hop, pop, ripple]);
@@ -133,7 +133,7 @@ function TabCell({ def, color, muted, focused, onPress, onLongPress }: {
       onPress={onPress}
       onLongPress={onLongPress}
       onPressIn={() => { press.value = withSpring(0.82, { damping: 14, stiffness: 420 }); }}
-      onPressOut={() => { press.value = withSpring(1, { damping: 8, stiffness: 260 }); }}
+      onPressOut={() => { press.value = withSpring(1, { damping: 16, stiffness: 260 }); }}
       style={styles.cell}
       accessibilityRole="tab"
       accessibilityState={{ selected: focused }}

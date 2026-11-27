@@ -1,8 +1,9 @@
 // components/TapLogger.tsx — log a workout with taps only (no voice, no typing).
+// One thing per screen:
 // 1. Tap a muscle on the body (each group has a labelled bubble).
-// 2. Pick an exercise: recommended ones first (today's plan, what you did lately, popular moves
-//    that fit your equipment), then every exercise for that muscle. The search icon finds any.
-// 3. Set sets, reps and weight with steppers and scroll wheels, rename it if you like, and add it.
+// 2. Pick an exercise: suggested ones first (today's plan, what you did lately, popular moves
+//    that fit your equipment), then every exercise for that muscle. Search finds any, or adds your own.
+// 3. Set sets, reps and weight, and add it.
 // Everything added is saved together as one workout (PRs are checked as usual).
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -23,7 +24,6 @@ import { closestOnLadder, KETTLEBELL_SIZES, PLATE_SIZES } from '../constants/sta
 import { getSplitConfig } from './SplitWizard';
 import { BodyMap, BodySide } from './BodyMap';
 import { WheelPicker } from './WheelPicker';
-import { LoopingThumb } from './ExerciseGuide';
 
 export interface TapEntry {
   name: string;
@@ -164,20 +164,31 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
     setTimeout(() => setToast(t => (t === msg ? null : t)), 1800);
   };
 
-  // Tapping a muscle opens the quick-add view straight away: the top suggestion is already
-  // picked with its sets, reps and weight, ready to adjust and add
+  // Tapping a muscle opens its exercise list (suggested ones on top)
   const pickGroup = (g: string) => {
     Haptics.selectionAsync().catch(() => {});
     setGroup(g);
     setSub(null);
     setQuery('');
     setSearching(false);
-    setEditing({ entry: blankEntry(g), index: null });
+    setEditing(null);
     // A beat to see the muscle light up first
-    setTimeout(() => setView('quick'), 180);
+    setTimeout(() => setView('list'), 180);
   };
 
-  /** Picked from a suggestion, the full list or search: back to quick-add with it. */
+  /** An exercise of your own, typed in search. */
+  const startCustom = (typed: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    const name = typed.trim().replace(/\s+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+    const muscle = group ?? 'Other';
+    setGroup(muscle);
+    setEditing({ entry: blankEntry(muscle, name), index: null });
+    setQuery('');
+    setSearching(false);
+    setView('quick');
+  };
+
+  /** Picked from the list or search: set the numbers next. */
   const startEntry = (e: CatalogExercise) => {
     Haptics.selectionAsync().catch(() => {});
     const muscle = query.trim() || !group ? bodyGroupOf(e.name, e.group) : group;
@@ -224,26 +235,20 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
   if (view === 'quick' && group && editing) {
     const color = C.mg[group] ?? C.accent;
     const isUpdate = editing.index !== null;
+    const back = () => { setEditing(null); setView(isUpdate || group === 'Other' ? 'body' : 'list'); };
     return (
       <Animated.View entering={FadeInRight.duration(220)}>
         <View style={styles.listHead}>
-          <TouchableOpacity onPress={() => { setEditing(null); setView('body'); }} hitSlop={HIT} style={styles.iconBtn}
-            accessibilityLabel="Back to the body">
+          <TouchableOpacity onPress={back} hitSlop={HIT} style={styles.iconBtn} accessibilityLabel="Back">
             <Ionicons name="chevron-back" size={20} color={C.text} />
           </TouchableOpacity>
-          <View style={[styles.groupDot, { backgroundColor: color }]} />
-          <Text style={styles.listTitle}>{isUpdate ? 'Edit exercise' : group}</Text>
-          <TouchableOpacity onPress={() => { setSearching(true); setView('list'); }} hitSlop={HIT}
-            style={[styles.iconBtn, { marginLeft: 'auto' }]} accessibilityLabel="Search exercises">
-            <Ionicons name="search" size={18} color={C.accent} />
-          </TouchableOpacity>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.listTitle} numberOfLines={1}>{editing.entry.name}</Text>
+            <Text style={[styles.editMuscle, { color, marginTop: 1 }]}>{group.toUpperCase()}</Text>
+          </View>
         </View>
 
-        {/* Name, sets, reps and weight first; suggestions are one tap away and only fill the name */}
-        <EntryEditor key={`${editing.entry.name}-${editing.index}`} initial={editing.entry} isUpdate={isUpdate} embedded
-          suggestions={isUpdate ? [] : recommended}
-          onMore={isUpdate ? undefined : () => { setSearching(false); setView('list'); }}
-          onCancel={() => { setEditing(null); setView('body'); }}
+        <EntryEditor key={`${editing.entry.name}-${editing.index}`} initial={editing.entry} isUpdate={isUpdate}
           onDone={entry => commitEntry(entry, editing.index)} />
       </Animated.View>
     );
@@ -258,7 +263,7 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
       <View>
         {!query && recommended.length > 0 && (
           <>
-            <Text style={styles.kicker}>RECOMMENDED</Text>
+            <Text style={styles.kicker}>SUGGESTED</Text>
             {recommended.map(({ e, tag }) => (
               <ExerciseRow key={`r-${e.name}`} e={e} color={color} tag={tag} onPress={() => startEntry(e)} />
             ))}
@@ -277,6 +282,18 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
             })}
           </ScrollView>
         )}
+        {query.trim().length >= 2 && !catalogName(query.trim()) && (
+          <TouchableOpacity onPress={() => startCustom(query)} activeOpacity={0.8} style={styles.exRow}>
+            <View style={[styles.exThumb, { alignItems: 'center', justifyContent: 'center', backgroundColor: color + '18' }]}>
+              <Ionicons name="create-outline" size={18} color={color} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.exName} numberOfLines={1}>Add "{query.trim()}"</Text>
+              <Text style={styles.exSub}>As your own exercise</Text>
+            </View>
+            <Ionicons name="add-circle" size={24} color={color} />
+          </TouchableOpacity>
+        )}
         {(query || group) && (
           <Text style={styles.kicker}>
             {query ? `${filtered.length} RESULT${filtered.length === 1 ? '' : 'S'}` : `ALL ${group!.toUpperCase()} · ${filtered.length}`}
@@ -287,7 +304,7 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
     return (
       <Animated.View entering={FadeInRight.duration(220)} style={styles.listWrap}>
         <View style={styles.listHead}>
-          <TouchableOpacity onPress={() => { setView(group && editing ? 'quick' : 'body'); setQuery(''); setSearching(false); }}
+          <TouchableOpacity onPress={() => { setView('body'); setQuery(''); setSearching(false); }}
             hitSlop={HIT} style={styles.iconBtn}>
             <Ionicons name="chevron-back" size={20} color={C.text} />
           </TouchableOpacity>
@@ -296,7 +313,7 @@ export function TapLogger({ onSaved }: { onSaved: (entries: TapEntry[]) => void 
               <Ionicons name="search" size={15} color={C.muted} />
               <TextInput value={query} onChangeText={setQuery} autoFocus placeholder="Search every exercise"
                 placeholderTextColor={C.muted} style={styles.searchInput} returnKeyType="search" />
-              <TouchableOpacity onPress={() => { setQuery(''); setSearching(false); if (!group) setView('body'); else if (editing) setView('quick'); }} hitSlop={HIT}>
+              <TouchableOpacity onPress={() => { setQuery(''); setSearching(false); if (!group) setView('body'); }} hitSlop={HIT}>
                 <Ionicons name="close-circle" size={17} color={C.muted} />
               </TouchableOpacity>
             </Animated.View>
@@ -445,31 +462,24 @@ function tapLadder(name: string): number[] {
   }
 }
 
-function EntryEditor({ initial, isUpdate, embedded, suggestions = [], onMore, onCancel, onDone }: {
-  initial: TapEntry; isUpdate: boolean; embedded?: boolean;
-  suggestions?: { e: CatalogExercise; tag: Tag }[]; onMore?: () => void;
-  onCancel: () => void; onDone: (e: TapEntry) => void;
+function EntryEditor({ initial, isUpdate, onDone }: {
+  initial: TapEntry; isUpdate: boolean; onDone: (e: TapEntry) => void;
 }) {
   const { C } = useTheme();
   const styles = makeStyles(C);
-  // Nothing is filled in for you: the name comes from you (typed or a suggestion), then the numbers
-  const [name, setName] = useState(initial.name);
+  const name = initial.name.trim();
   const [sets, setSets] = useState(initial.sets);
   const [reps, setReps] = useState(initial.reps);
-  const trimmed = name.trim();
-  const repsOnly = useMemo(() => (trimmed ? isRepsOnly(catalogName(trimmed) ?? trimmed) : false), [trimmed]);
-  const steps = useMemo(() => tapLadder(trimmed), [trimmed]);
+  const repsOnly = useMemo(() => isRepsOnly(catalogName(name) ?? name), [name]);
+  const steps = useMemo(() => tapLadder(name), [name]);
   const [kg, setKg] = useState(() => closestOnLadder(initial.weight, steps));
-  // A different kind of exercise has different weight steps: keep the nearest
-  useEffect(() => { setKg(k => closestOnLadder(k, steps)); }, [steps]);
   const color = C.mg[initial.muscle] ?? C.accent;
-  const photos = trimmed ? findExercise(trimmed)?.images : undefined;
-  const last = useMemo(() => (trimmed ? getLastExerciseLog(catalogName(trimmed) ?? trimmed) : null), [trimmed]);
-  const ready = !!trimmed && reps > 0;
+  const last = useMemo(() => getLastExerciseLog(catalogName(name) ?? name), [name]);
+  const ready = reps > 0;
 
   const done = () => {
     if (!ready) return;
-    const finalName = catalogName(trimmed) ?? trimmed.replace(/\s+/g, ' ');
+    const finalName = catalogName(name) ?? name.replace(/\s+/g, ' ');
     // A name of your own is remembered as a custom exercise, so PRs score it the same way
     if (!catalogName(finalName)) addCustomExercise(finalName, initial.muscle, repsOnly ? 'reps' : 'weight');
     onDone({ ...initial, name: finalName, sets, reps, weight: repsOnly ? 0 : kg, repsOnly });
@@ -480,66 +490,30 @@ function EntryEditor({ initial, isUpdate, embedded, suggestions = [], onMore, on
     setSets(s => Math.min(12, Math.max(1, s + d)));
   };
 
+  // Same as last time, in one tap
+  const useLast = () => {
+    if (!last) return;
+    Haptics.selectionAsync().catch(() => {});
+    setSets(Math.min(12, Math.max(1, last.sets || 1)));
+    setReps(Math.min(50, Math.max(0, last.reps || 0)));
+    if (!repsOnly) setKg(closestOnLadder(last.weight || 0, steps));
+  };
+
   return (
-    <Animated.View entering={FadeInRight.duration(220)}>
-      {!embedded && (
-        <View style={styles.listHead}>
-          <TouchableOpacity onPress={onCancel} hitSlop={HIT} style={styles.iconBtn}>
-            <Ionicons name="chevron-back" size={20} color={C.text} />
-          </TouchableOpacity>
-          <Text style={styles.listTitle}>{isUpdate ? 'Edit exercise' : 'Add exercise'}</Text>
-        </View>
-      )}
-
-      {/* Name: type anything, or tap a suggestion */}
-      <View style={[styles.editCard, { borderColor: trimmed ? color + '88' : C.border }]}>
-        {photos && photos.length > 0 ? (
-          <View style={styles.editPhoto}><LoopingThumb images={photos} width={72} height={48} /></View>
-        ) : (
-          <View style={[styles.editPhoto, styles.noPhoto, { backgroundColor: color + '18' }]}>
-            <Ionicons name="barbell-outline" size={20} color={color} />
-          </View>
-        )}
-        <View style={{ flex: 1 }}>
-          <TextInput value={name} onChangeText={setName} placeholder="Exercise name" placeholderTextColor={C.muted}
-            style={[styles.nameInput, { borderColor: trimmed ? color : C.border }]} maxLength={60} returnKeyType="done" />
-          <Text style={[styles.editMuscle, { color }]}>{initial.muscle.toUpperCase()}</Text>
-          {last && (
-            <Text style={styles.lastTxt}>
-              Last time: {last.sets} × {last.reps}{last.weight > 0 ? ` @ ${last.weight} kg` : ''}
-            </Text>
-          )}
-        </View>
-      </View>
-
-      {suggestions.length > 0 && (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recRow}
-          keyboardShouldPersistTaps="handled">
-          {suggestions.map(({ e, tag }) => {
-            const on = e.name === trimmed;
-            return (
-              <TouchableOpacity key={e.name} onPress={() => { Haptics.selectionAsync().catch(() => {}); setName(e.name); }}
-                activeOpacity={0.85} style={[styles.recChip, on && { borderColor: color, backgroundColor: color + '18' }]}>
-                {e.images[0] && <Image source={e.images[0]} style={styles.recThumb} resizeMode="cover" />}
-                <View style={{ flexShrink: 1 }}>
-                  <Text style={[styles.recName, on && { color }]} numberOfLines={2}>{e.name}</Text>
-                  <Text style={[styles.recTag, { color }]}>{TAG_LABEL[tag]}</Text>
-                </View>
-              </TouchableOpacity>
-            );
-          })}
-          {onMore && (
-            <TouchableOpacity onPress={onMore} activeOpacity={0.85} style={[styles.recChip, styles.recMore]}>
-              <Ionicons name="list" size={18} color={C.accent} />
-              <Text style={[styles.recName, { color: C.accent }]}>All {initial.muscle.toLowerCase()}{'\n'}exercises</Text>
-            </TouchableOpacity>
-          )}
-        </ScrollView>
+    <View>
+      {last && (
+        <TouchableOpacity onPress={useLast} activeOpacity={0.8} style={styles.lastRow}>
+          <Ionicons name="time-outline" size={15} color={C.muted} />
+          <Text style={styles.lastTxt}>
+            Last time: {last.sets} × {last.reps}{last.weight > 0 ? ` @ ${last.weight} kg` : ''}
+          </Text>
+          <Text style={[styles.lastUse, { color }]}>Use</Text>
+        </TouchableOpacity>
       )}
 
       <View style={styles.dials}>
         <View style={styles.dial}>
-          <Text style={styles.dialLbl}>Sets</Text>
+          <Text style={styles.dialLbl}>SETS</Text>
           <View style={styles.stepper}>
             <TouchableOpacity onPress={() => step(-1)} style={styles.stepBtn} hitSlop={HIT} accessibilityLabel="Fewer sets">
               <Ionicons name="remove" size={18} color={C.text} />
@@ -550,13 +524,15 @@ function EntryEditor({ initial, isUpdate, embedded, suggestions = [], onMore, on
             </TouchableOpacity>
           </View>
         </View>
+        <View style={styles.dialDivider} />
         <View style={styles.dial}>
-          <Text style={styles.dialLbl}>Reps</Text>
+          <Text style={styles.dialLbl}>REPS</Text>
           <WheelPicker items={REP_ITEMS} width={64} index={reps} onChange={setReps} />
         </View>
+        <View style={styles.dialDivider} />
         {repsOnly ? (
           <View style={styles.dial}>
-            <Text style={styles.dialLbl}>Weight</Text>
+            <Text style={styles.dialLbl}>WEIGHT</Text>
             <View style={styles.bwBox}>
               <Ionicons name="body-outline" size={18} color={color} />
               <Text style={styles.bwTxt}>Bodyweight</Text>
@@ -564,24 +540,19 @@ function EntryEditor({ initial, isUpdate, embedded, suggestions = [], onMore, on
           </View>
         ) : (
           <View style={[styles.dial, { flex: 1.25 }]}>
-            <Text style={styles.dialLbl}>Weight (kg)</Text>
+            <Text style={styles.dialLbl}>KG</Text>
             <WheelPicker key={`${steps.length}-${steps[1]}`} items={steps.map(String)} width={84}
               index={Math.max(0, steps.indexOf(kg))} onChange={i => setKg(steps[i])} />
           </View>
         )}
       </View>
 
-      <Text style={[styles.summary, !ready && { color: C.muted }]}>
-        {!trimmed ? 'Name the exercise or pick one above'
-          : reps === 0 ? 'Scroll the reps to how many you did'
-          : `${sets} set${sets === 1 ? '' : 's'} of ${reps} rep${reps === 1 ? '' : 's'}${repsOnly ? '' : ` with ${kg} kg`}`}
-      </Text>
       <TouchableOpacity onPress={done} disabled={!ready} activeOpacity={0.85}
-        style={[styles.saveBtn, { backgroundColor: color }, !ready && { opacity: 0.4 }]}>
+        style={[styles.saveBtn, { backgroundColor: color, marginTop: 16 }, !ready && { opacity: 0.4 }]}>
         <Ionicons name={isUpdate ? 'checkmark-circle' : 'add-circle'} size={19} color="#fff" />
-        <Text style={styles.saveTxt}>{isUpdate ? 'Update' : 'Add to workout'}</Text>
+        <Text style={styles.saveTxt}>{!ready ? 'Scroll to your reps' : isUpdate ? 'Update' : 'Add to workout'}</Text>
       </TouchableOpacity>
-    </Animated.View>
+    </View>
   );
 }
 
@@ -637,8 +608,11 @@ function makeStyles(C: any) {
     renameRow:  { flexDirection: 'row', alignItems: 'center', gap: 6 },
     renameInput:{ flex: 1, fontSize: 15, fontWeight: '700', color: C.text, borderBottomWidth: 1.5, paddingVertical: 2 },
     editMuscle: { fontSize: 11, fontWeight: '800', marginTop: 3, letterSpacing: 0.5 },
-    lastTxt:    { fontSize: 11, fontWeight: '600', color: C.muted, marginTop: 3 },
-    dials:      { flexDirection: 'row', gap: 8, marginTop: 14, backgroundColor: C.bg, borderRadius: 18, borderWidth: 1, borderColor: C.border, paddingVertical: 10 },
+    lastTxt:    { flex: 1, fontSize: 13, fontWeight: '700', color: C.textSub },
+    lastRow:    { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 11, borderRadius: 14, backgroundColor: C.bg, borderWidth: 1, borderColor: C.border, marginTop: 4 },
+    lastUse:    { fontSize: 13, fontWeight: '800' },
+    dialDivider:{ width: 1, alignSelf: 'stretch', marginVertical: 8, backgroundColor: C.border },
+    dials:      { flexDirection: 'row', gap: 4, marginTop: 12, backgroundColor: C.bg, borderRadius: 18, borderWidth: 1, borderColor: C.border, paddingVertical: 10 },
     dial:       { flex: 1, alignItems: 'center' },
     dialLbl:    { fontSize: 11, fontWeight: '800', color: C.muted, marginBottom: 4, letterSpacing: 0.4 },
     stepper:    { flexDirection: 'row', alignItems: 'center', gap: 8, height: 102 },

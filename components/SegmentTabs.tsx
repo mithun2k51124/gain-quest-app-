@@ -91,8 +91,8 @@ function Cell<K extends string>({ def, muted, focused, onPress }: { def: Segment
   // Becoming the active section: the icon hops, pops and sends out a ripple
   useEffect(() => {
     if (!focused) return;
-    hop.value = withSequence(withTiming(-5, { duration: 120, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 7, stiffness: 260 }));
-    pop.value = withSequence(withTiming(1.25, { duration: 120 }), withSpring(1, { damping: 6, stiffness: 240 }));
+    hop.value = withSequence(withTiming(-5, { duration: 120, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 16, stiffness: 260 }));
+    pop.value = withSequence(withTiming(1.25, { duration: 120 }), withSpring(1, { damping: 14, stiffness: 240 }));
     ripple.value = 0;
     ripple.value = withTiming(1, { duration: 540, easing: Easing.out(Easing.cubic) });
   }, [focused, hop, pop, ripple]);
@@ -109,7 +109,7 @@ function Cell<K extends string>({ def, muted, focused, onPress }: { def: Segment
     <Pressable
       onPress={onPress}
       onPressIn={() => { press.value = withSpring(0.86, { damping: 14, stiffness: 420 }); }}
-      onPressOut={() => { press.value = withSpring(1, { damping: 8, stiffness: 260 }); }}
+      onPressOut={() => { press.value = withSpring(1, { damping: 16, stiffness: 260 }); }}
       style={styles.cell}
       accessibilityRole="tab"
       accessibilityState={{ selected: focused }}
