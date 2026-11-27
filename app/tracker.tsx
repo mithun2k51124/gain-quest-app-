@@ -1,11 +1,12 @@
 // app/tracker.tsx — Daily Tracker with Interactive Drag-and-Drop Widgets
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState, useEffect } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -18,6 +19,7 @@ import {
   todayStr,
   getGoals,
   addWater,
+  removeLastWater,
   getFoodLog,
   deleteFoodEntry,
   getSetting,
@@ -132,6 +134,8 @@ export default function TrackerScreen() {
     setSummary({ weight: getLatestWeight(), weightGoal: g.weight_goal || 0, suppTaken: supp.taken, suppTotal: supp.total });
     setRefreshKey(k => k + 1);
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   useFocusEffect(
     useCallback(() => {
@@ -212,14 +216,13 @@ export default function TrackerScreen() {
     load();
   };
 
+  // Takes back the day's last glass, any time (saved in the database, not just this screen)
   const handleUndoWater = () => {
-    if (lastWaterAdd > 0) {
-      addWater(-lastWaterAdd);
-      setLastWaterAdd(0);
-      load();
-    } else {
-      showAlert('Undo', 'No recent water entry to undo.');
-    }
+    const ml = removeLastWater();
+    setLastWaterAdd(0);
+    load();
+    if (ml > 0) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    else showAlert('Nothing to undo', 'No water logged today yet.');
   };
 
   const waterOptions = WATER_OPTIONS.map(w => ({

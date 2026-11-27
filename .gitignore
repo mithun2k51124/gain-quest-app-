@@ -18,3 +18,4 @@ dist/
 
 # Local native modules: Gradle build output
 modules/*/android/build/
+modules/*/android/.gradle/

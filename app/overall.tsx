@@ -1,5 +1,5 @@
 // app/overall.tsx — Overall Activity with Stadium Racetrack Concentric Rings
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   Modal,
   Dimensions,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 import { useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Rect, Path, Circle, G, Defs, LinearGradient, Stop } from 'react-native-svg';
@@ -419,6 +420,8 @@ export default function OverallScreen() {
     setWeight(getLatestWeight());
     setSupplements(getSupplementProgress());
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   useFocusEffect(
     useCallback(() => {

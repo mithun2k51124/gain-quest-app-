@@ -8,6 +8,7 @@ import * as TaskManager from 'expo-task-manager';
 import { initializeDatabase } from '../db/database';
 import { syncSteps } from './steps';
 import { logError } from './logError';
+import { uploadMySteps } from './challenges';
 
 export const STEP_TASK = 'gainquest-step-sync';
 
@@ -17,6 +18,8 @@ TaskManager.defineTask(STEP_TASK, async () => {
     // so the database may not be set up yet. initializeDatabase is safe to call again.
     initializeDatabase();
     await syncSteps();
+    // Signed in: keep challenge step counts up to date even when the app isn't opened
+    try { await uploadMySteps(); } catch (e) { logError('stepTaskUpload', e); }
     return BackgroundTask.BackgroundTaskResult.Success;
   } catch (e) {
     logError('stepTask', e);

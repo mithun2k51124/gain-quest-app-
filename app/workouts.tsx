@@ -12,6 +12,7 @@ import {
   Image,
   Pressable,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 import Animated, { Easing, FadeInLeft, FadeInRight, ZoomIn, useAnimatedRef, useScrollOffset } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useLocalSearchParams } from 'expo-router';
@@ -25,6 +26,8 @@ import {
   deleteWorkoutPlanExercise,
   getMuscleTracker,
   createWorkoutSession,
+  updateSessionNotes,
+  ExerciseLog as LoggedRow,
   logExercise,
   getSessionExercises,
   getExercisesForDate,
@@ -57,6 +60,8 @@ import { SegmentTabs, SegmentDef } from '../components/SegmentTabs';
 import { PullToRefresh } from '../components/PullToRefresh';
 import { SetSession } from '../components/SetSession';
 import { WorkoutCalendar, longDate } from '../components/WorkoutCalendar';
+import { EditSetSheet } from '../components/EditSetSheet';
+import { emitAppEvent } from '../utils/appEvents';
 import { weightStepsFor } from '../constants/equipment';
 import { closestOnLadder, stepsAway } from '../constants/startingLoads';
 import { getLoadFeedback, saveLoadFeedback, Vote } from '../utils/loadFeedback';
@@ -82,6 +87,18 @@ function isDateStr(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00`);
   return !isNaN(d.getTime()) && toDateStr(d) === s;
+}
+/** The day before / after a YYYY-MM-DD date. */
+function shiftDay(s: string, n: number): string {
+  const d = new Date(`${s}T00:00:00`);
+  d.setDate(d.getDate() + n);
+  return toDateStr(d);
+}
+/** "Today", "Yesterday" or e.g. "Mon, 2 Nov". */
+function dayLabel(s: string): string {
+  if (s === todayStr()) return 'Today';
+  if (s === daysAgoStr(1)) return 'Yesterday';
+  return new Date(`${s}T00:00:00`).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 /** Today's planned exercises, minus any skipped with the trash on their Log card. */
 function todaysPlan(): WorkoutPlanExercise[] {
@@ -934,6 +951,7 @@ export default function WorkoutsScreen() {
   const [muscles, setMuscles] = useState<MuscleEntry[]>([]);
   const [sessions, setSessions] = useState<any[]>([]);
   const [histDate, setHistDate] = useState<string | null>(null);  // History day; null = latest workout
+  const [editLog, setEditLog] = useState<LoggedRow | null>(null);   // a logged set being fixed or deleted
   const [recentLogs, setRecentLogs] = useState<ExerciseLog[]>([]);  // last 4 weeks, for the Muscles tab
 
   const [sessionId, setSessionId] = useState<number | null>(null);
@@ -987,6 +1005,8 @@ export default function WorkoutsScreen() {
     }
     if (isDateStr(date)) setExercises(loggedOn(date));
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   // Just the plan, for edits that save as they're made (each tap in the exercise picker): no full reload
   const loadPlan = useCallback(() => {
@@ -1237,7 +1257,7 @@ export default function WorkoutsScreen() {
           <>
             <View style={{ paddingHorizontal: 4, marginBottom: 16, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
               <Text style={{ fontSize: 20, fontWeight: '800', color: C.text }}>
-                {sessionId ? `Session #${sessionId}` : "Today's Workout"}
+                {sessionDate === todayStr() ? "Today's Workout" : `Workout · ${dayLabel(sessionDate)}`}
               </Text>
               {sessionId !== null && (
                 <TouchableOpacity onPress={finishSession} style={{ paddingHorizontal: 16, paddingVertical: 8, backgroundColor: C.water, borderRadius: 12 }}>
@@ -1247,36 +1267,47 @@ export default function WorkoutsScreen() {
             </View>
 
             {todaysExercises.length === 0 ? (
-              <EmptyState
-                icon="calendar-outline"
-                message="No Plan for Today"
-                sub="Go to Planner tab and add exercises for today."
-              />
+              <View>
+                <EmptyState
+                  icon="calendar-outline"
+                  message="Nothing planned for today"
+                  sub="You can still log a workout, or plan your week so it shows up here."
+                />
+                <View style={{ gap: 10, marginTop: -8 }}>
+                  <Btn label="Log a workout" icon="sparkles" color={C.purple} onPress={() => emitAppEvent('openLogIt')} />
+                  <Btn label="Plan my week" icon="calendar-outline" color={C.accent} outline onPress={() => setTab('Planner')} />
+                </View>
+              </View>
             ) : (
               <>
-                {!sessionId && (
-                  <Card accent={C.accent}>
-                    <View style={styles.section}>
-                      <Text style={styles.fieldLabel}>Date</Text>
-                      <TextInput
-                        style={styles.input}
-                        value={sessionDate}
-                        onChangeText={d => setSessionDate(d, true)}
-                        placeholder="YYYY-MM-DD"
-                        placeholderTextColor={C.muted}
-                      />
-
-                      <Text style={styles.fieldLabel}>Notes</Text>
-                      <TextInput
-                        style={[styles.input, { marginBottom: 0 }]}
-                        value={sessionNotes}
-                        onChangeText={setSessionNotes}
-                        placeholder="Session notes..."
-                        placeholderTextColor={C.muted}
-                      />
+                <Card accent={C.accent}>
+                  <View style={styles.section}>
+                    <Text style={styles.fieldLabel}>Date</Text>
+                    <View style={styles.dateRow}>
+                      <TouchableOpacity
+                        onPress={() => { setSessionId(null); setSessionDate(shiftDay(sessionDate, -1), true); }}
+                        style={styles.dateBtn} hitSlop={8} accessibilityLabel="Day before">
+                        <Ionicons name="chevron-back" size={20} color={C.text} />
+                      </TouchableOpacity>
+                      <Text style={styles.dateTxt}>{dayLabel(sessionDate)}</Text>
+                      <TouchableOpacity
+                        onPress={() => { setSessionId(null); setSessionDate(shiftDay(sessionDate, 1), true); }}
+                        disabled={sessionDate >= todayStr()}
+                        style={[styles.dateBtn, sessionDate >= todayStr() && { opacity: 0.3 }]} hitSlop={8} accessibilityLabel="Day after">
+                        <Ionicons name="chevron-forward" size={20} color={C.text} />
+                      </TouchableOpacity>
                     </View>
-                  </Card>
-                )}
+
+                    <Text style={styles.fieldLabel}>Notes</Text>
+                    <TextInput
+                      style={[styles.input, { marginBottom: 0 }]}
+                      value={sessionNotes}
+                      onChangeText={t => { setSessionNotes(t); if (sessionId) updateSessionNotes(sessionId, t); }}
+                      placeholder="Session notes..."
+                      placeholderTextColor={C.muted}
+                    />
+                  </View>
+                </Card>
 
                 {/* View All toggle + Grouped accordion */}
                 {(() => {
@@ -1420,7 +1451,7 @@ export default function WorkoutsScreen() {
                     return (
                       <Card accent={C.accent}>
                         <View style={styles.section}>
-                          <Text style={styles.histKicker}>YOUR WORKOUT</Text>
+                          <Text style={styles.histKicker}>YOUR WORKOUT · TAP A SET TO FIX IT</Text>
                           <Text style={styles.histTitle}>{longDate(activeDate)}</Text>
                           {byEx.length > 0 ? (
                             <>
@@ -1448,11 +1479,13 @@ export default function WorkoutsScreen() {
                                     </View>
                                     <View style={styles.histSets}>
                                       {e.sets.map((s, i) => (
-                                        <View key={s.id ?? i} style={styles.histSet}>
+                                        <TouchableOpacity key={s.id ?? i} style={[styles.histSet, { flexDirection: 'row', alignItems: 'center' }]} activeOpacity={0.7}
+                                          onPress={() => setEditLog(s)} accessibilityLabel={`Edit ${e.name} set`}>
                                           <Text style={styles.histSetTxt}>
                                             {(s.sets || 1) > 1 ? `${s.sets}×` : ''}{s.reps}{s.weight > 0 ? ` × ${s.weight} kg` : ' reps'}
                                           </Text>
-                                        </View>
+                                          <Ionicons name="create-outline" size={11} color={C.muted} style={{ marginLeft: 4 }} />
+                                        </TouchableOpacity>
                                       ))}
                                     </View>
                                   </View>
@@ -1568,6 +1601,8 @@ export default function WorkoutsScreen() {
           );
         })()}
       </Modal>
+      <EditSetSheet log={editLog} onClose={() => setEditLog(null)}
+        onChanged={() => { load(); setStreakKey(k => k + 1); emitAppEvent('dataChanged'); }} />
     </SafeAreaView>
   );
 }
@@ -2081,6 +2116,9 @@ function makeStyles(C: any) { return StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: C.border,
   },
+  dateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 },
+  dateBtn: { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.border, backgroundColor: C.bg },
+  dateTxt: { flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '800', color: C.text },
   deletePlanExBtn: {
     paddingHorizontal: 8,
     paddingVertical: 4,

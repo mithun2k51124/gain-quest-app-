@@ -5,6 +5,7 @@ import {
   Dimensions, Modal, Image,
   FlatList, Alert, ActionSheetIOS, Platform,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 import { useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { VictoryChart, VictoryLine, VictoryAxis,
@@ -109,6 +110,8 @@ export default function AnalyticsScreen() {
 
     loadDayData(selectedDay);
   }, [selectedDay, loadDayData]);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', loadAll), [loadAll]);
 
   useEffect(() => {
     loadDayData(selectedDay);
@@ -130,23 +133,20 @@ export default function AnalyticsScreen() {
   };
 
   const pickPhoto = async () => {
-    const options = ['Take Photo', 'Choose from Gallery', 'Browse Files', 'Cancel'];
+    const options = ['Take Photo', 'Choose from Gallery', 'Cancel'];
     const doAction = async (idx: number) => {
       let result: ImagePicker.ImagePickerResult | null = null;
       if (idx === 0) {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
-        if (status !== 'granted') { Alert.alert('Permission needed', 'Camera access is required.'); return; }
+        if (status !== 'granted') { showAlert('Camera is off', 'Allow the camera for GainQuest in your phone settings to take progress photos.'); return; }
         result = await ImagePicker.launchCameraAsync({ quality: 1, allowsEditing: false, aspect: [4,3] });
       } else if (idx === 1) {
         const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (status !== 'granted') { Alert.alert('Permission needed', 'Gallery access is required.'); return; }
-        result = await ImagePicker.launchImageLibraryAsync({ quality: 1, allowsMultipleSelection: true, mediaTypes: 'images' });
-      } else if (idx === 2) {
-        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (status !== 'granted') { Alert.alert('Permission needed', 'Files access is required.'); return; }
+        if (status !== 'granted') { showAlert('Photos are off', 'Allow photo access for GainQuest in your phone settings to add progress photos.'); return; }
         result = await ImagePicker.launchImageLibraryAsync({ quality: 1, allowsMultipleSelection: true, mediaTypes: 'images' });
       }
       if (!result || result.canceled || !result.assets) return;
+      let failed = 0;
       for (const asset of result.assets) {
         try {
           // Compress to max 900px wide, 75% quality
@@ -160,7 +160,12 @@ export default function AnalyticsScreen() {
           const destUri = FileSystem.documentDirectory + filename;
           await FileSystem.copyAsync({ from: compressed.uri, to: destUri });
           addProgressPhoto(selectedDay, destUri);
-        } catch (e) { console.warn('Photo save error', e); }
+        } catch (e) { failed++; logError('savePhoto', e); }
+      }
+      if (failed) {
+        showAlert('Photo not saved', failed === result.assets.length
+          ? 'The photo could not be saved. Check your phone has free space and try again.'
+          : `${failed} of ${result.assets.length} photos could not be saved. Check your phone has free space.`);
       }
       setPhotoDates(getProgressPhotoDates());
       setDayPhotos(getProgressPhotos(selectedDay));
@@ -168,21 +173,20 @@ export default function AnalyticsScreen() {
 
     if (Platform.OS === 'ios') {
       ActionSheetIOS.showActionSheetWithOptions(
-        { options, cancelButtonIndex: 3 },
+        { options, cancelButtonIndex: 2 },
         doAction
       );
     } else {
-      Alert.alert('Add Progress Photo', 'Choose source', [
-        { text: 'Take Photo',        onPress: () => doAction(0) },
+      showAlert('Add progress photo', 'Take a new photo or pick from your gallery.', [
+        { text: 'Take Photo', onPress: () => doAction(0) },
         { text: 'Choose from Gallery', onPress: () => doAction(1) },
-        { text: 'Browse Files',      onPress: () => doAction(2) },
         { text: 'Cancel', style: 'cancel' },
       ]);
     }
   };
 
   const deletePhoto = async (photo: ProgressPhoto) => {
-    Alert.alert('Delete Photo', 'Remove this progress photo?', [
+    showAlert('Delete photo?', 'Remove this progress photo?', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: async () => {
         try { await FileSystem.deleteAsync(photo.uri, { idempotent: true }); } catch (e) { logError('deletePhoto', e); }

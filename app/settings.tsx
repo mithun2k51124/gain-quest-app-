@@ -22,6 +22,7 @@ import { TITLE_STYLE } from '../constants/fonts';
 import { SheetScroll, SheetInput } from '../components/SheetKeyboard';
 import { RefreshScrollView } from '../components/PullToRefresh';
 import { useTurnOnSteps, StepsGoalModal, formatK } from '../components/StepsWidget';
+import { AccountCard } from '../components/AccountCard';
 import { disableSteps, stepsEnabledSetting, hasActivityPermission } from '../utils/stepPermission';
 import { getStepMode } from '../modules/step-counter';
 import { exportBackup, estimateBackupSize, formatBytes, lastBackupAt, pickBackupFile, restoreBackup } from '../utils/backup';
@@ -296,6 +297,10 @@ export default function SettingsScreen() {
             <Text style={[styles.editProfileTxt, { color: C.accent }]}>Edit</Text>
           </TouchableOpacity>
         </View>
+
+        {/* ── Account (optional: Friends & Leaderboard) ───────────────── */}
+        <SectionHeader title="Account" icon="person-circle-outline" />
+        <AccountCard />
 
         {/* ── Goals ────────────────────────────────────────────────────── */}
         <SectionHeader title="Daily Goals" icon="locate-outline" />

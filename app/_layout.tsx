@@ -175,6 +175,8 @@ function RootLayoutInner() {
         <Tabs.Screen name="settings" options={{ href: null, title: 'Settings' }} />
         {/* Analytics opens from the chart button in the Home header */}
         <Tabs.Screen name="analytics" options={{ href: null, title: 'Analytics' }} />
+        {/* Friends & step challenges open from the Friends card on Home */}
+        <Tabs.Screen name="friends" options={{ href: null, title: 'Friends' }} />
       </Tabs>
         </View>
       </GestureDetector>

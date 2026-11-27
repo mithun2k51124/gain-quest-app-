@@ -10,10 +10,12 @@ import {
   Image,
   AppState,
 } from 'react-native';
+import { onAppEvent } from '../utils/appEvents';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { syncSteps } from '../utils/steps';
 import { getStepMode } from '../modules/step-counter';
 import { StepsWidget } from '../components/StepsWidget';
+import { FriendsWidget } from '../components/FriendsWidget';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, G } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
@@ -61,7 +63,7 @@ import { EXERCISE_CATALOG, findExercise } from '../constants/exerciseCatalog';
 import { turnOnReminders, notificationsAvailable, remindersEnabled, REMINDERS_UNAVAILABLE_MSG } from '../utils/reminders';
 import { currentPicks, subscribePicks } from '../utils/libraryPicks';
 
-export type HomeSectionKey = 'workout' | 'overview' | 'week_habits' | 'steps' | 'reminders' | 'library';
+export type HomeSectionKey = 'workout' | 'overview' | 'week_habits' | 'steps' | 'friends' | 'reminders' | 'library';
 
 // Order on a fresh install (and after Reset); a saved order wins
 const DEFAULT_SECTIONS: HomeSectionKey[] = [
@@ -70,6 +72,7 @@ const DEFAULT_SECTIONS: HomeSectionKey[] = [
   'library',
   'week_habits',
   'steps',
+  'friends',
   'reminders',
 ];
 
@@ -94,6 +97,7 @@ const WIDGET_INFO: Record<HomeSectionKey, { title: string; icon: string }> = {
   overview:    { title: 'Overview', icon: 'grid-outline' },
   week_habits: { title: "Today's Habits", icon: 'battery-charging-outline' },
   steps:       { title: 'Steps', icon: 'footsteps-outline' },
+  friends:     { title: 'Friends', icon: 'people-outline' },
   reminders:   { title: 'Reminders', icon: 'notifications-outline' },
   library:     { title: 'Exercise Library', icon: 'book-outline' },
 };
@@ -186,6 +190,8 @@ export default function DashboardScreen() {
     // A plan exists once a split was built or any exercise was put in the planner
     setHasPlan(!!getSplitConfig() || getWorkoutPlanExercises().length > 0);
   }, []);
+  // Reload when something is logged from the Log it sheet over this screen
+  useEffect(() => onAppEvent('dataChanged', load), [load]);
 
   // Read the step chip, then reload if it found new steps
   const refreshSteps = useCallback(() => {
@@ -282,6 +288,9 @@ export default function DashboardScreen() {
           break;
         case 'library':
           setLibraryOpen(true);
+          break;
+        case 'friends':
+          router.push({ pathname: '/friends', params: { from: '/' } } as any);
           break;
       }
     }, 180);
@@ -549,6 +558,18 @@ export default function DashboardScreen() {
     </View>
   );
 
+  const renderFriendsSection = (isActive: boolean) => (
+    <View style={styles.sectionWrap}>
+      <View style={styles.sectionHeaderRow}>
+        <SectionHeader title="Friends" />
+        <View style={styles.dragGripBox}>
+          <Ionicons name="reorder-two" size={18} color={isActive ? C.teal : C.muted + '77'} />
+        </View>
+      </View>
+      <FriendsWidget highlight={isActive ? styles.activeCardGlow : undefined} />
+    </View>
+  );
+
   /** Header bell: bring the Reminders widget into view and briefly highlight it. */
   const scrollToReminders = () => {
     boardRef.current?.scrollToKey('reminders', 0.1);
@@ -646,13 +667,14 @@ export default function DashboardScreen() {
       case 'overview': return renderOverviewSection(isActive);
       case 'week_habits': return renderWeekHabitsSection(isActive);
       case 'steps': return renderStepsSection(isActive);
+      case 'friends': return renderFriendsSection(isActive);
       case 'reminders': return renderRemindersSection(isActive);
       case 'library': return renderLibrarySection(isActive);
     }
   };
 
   const widgetColor: Record<HomeSectionKey, string> = {
-    workout: C.purple, overview: '#FF6B35', week_habits: C.water, steps: C.teal, reminders: C.orange, library: C.accent,
+    workout: C.purple, overview: '#FF6B35', week_habits: C.water, steps: C.teal, friends: C.teal, reminders: C.orange, library: C.accent,
   };
   const labelFor = (k: HomeSectionKey): WidgetLabel => ({ ...WIDGET_INFO[k], color: widgetColor[k] });
 

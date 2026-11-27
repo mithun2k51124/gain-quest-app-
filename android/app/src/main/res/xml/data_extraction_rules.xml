@@ -5,8 +5,16 @@
 <data-extraction-rules>
   <cloud-backup>
     <include domain="file" path="SQLite/" />
+      <!-- Sign-in session (Friends): never leaves the phone; sign in again on a new one -->
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage" />
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage-wal" />
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage-shm" />
   </cloud-backup>
   <device-transfer>
     <include domain="file" path="." />
+      <!-- Sign-in session (Friends): never leaves the phone; sign in again on a new one -->
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage" />
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage-wal" />
+      <exclude domain="file" path="SQLite/ExpoSQLiteStorage-shm" />
   </device-transfer>
 </data-extraction-rules>
